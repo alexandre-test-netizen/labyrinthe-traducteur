@@ -97,6 +97,11 @@ class SubtitleTranslatorApp(ctk.CTk):
         self._build_ui()
         self._on_mode_change(self.mode_var.get())
         self.after(100, self._poll_queue)
+        self.after(100, self._poll_queue)
+        if len(sys.argv) > 1:
+            candidate = Path(sys.argv[1])
+            if candidate.is_file():
+                self.after(150, lambda p=candidate: self._preload_video(p))
 
     def report_callback_exception(self, exc, val, tb) -> None:
         details = "".join(traceback.format_exception(exc, val, tb))
@@ -279,6 +284,16 @@ class SubtitleTranslatorApp(ctk.CTk):
         self.file_label.configure(text=name, text_color=("gray10", "gray95"))
         self.status_label.configure(
             text="Vidéo prête. Cliquez sur « Traduire les sous-titres »."
+        )
+
+    def _preload_video(self, path: Path) -> None:
+        self.video_path = path.resolve()
+        name = self.video_path.name
+        if len(name) > 52:
+            name = name[:26] + "…" + name[-22:]
+        self.file_label.configure(text=name, text_color=("gray10", "gray95"))
+        self.status_label.configure(
+            text="Vidéo chargée depuis le Téléchargeur. Cliquez sur « Traduire les sous-titres »."
         )
 
     def _set_controls_state(self, running: bool) -> None:
