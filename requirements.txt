@@ -1,0 +1,4 @@
+faster-whisper>=1.1.0
+argostranslate>=1.9.6
+customtkinter>=5.2.2
+Pillow>=10.0.0

@@ -1,0 +1,945 @@
+from __future__ import annotations
+
+import os
+import re
+import shutil
+import subprocess
+import sys
+import tempfile
+import threading
+import time
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Callable
+
+import argostranslate.package
+import argostranslate.translate
+from faster_whisper import WhisperModel
+from PIL import ImageFont
+
+# Nom affiché -> (code ISO 639-1 pour Whisper/Argos, code ISO 639-2 pour MKV)
+LANGUAGES: dict[str, tuple[str, str]] = {
+    "Français": ("fr", "fre"),
+    "Anglais": ("en", "eng"),
+    "Espagnol": ("es", "spa"),
+    "Allemand": ("de", "ger"),
+    "Italien": ("it", "ita"),
+    "Portugais": ("pt", "por"),
+    "Néerlandais": ("nl", "dut"),
+    "Finnois": ("fi", "fin"),
+    "Suédois": ("sv", "swe"),
+    "Russe": ("ru", "rus"),
+    "Polonais": ("pl", "pol"),
+    "Arabe": ("ar", "ara"),
+    "Chinois": ("zh", "chi"),
+    "Japonais": ("ja", "jpn"),
+    "Coréen": ("ko", "kor"),
+}
+
+WHISPER_MODELS: dict[str, str] = {
+    "Rapide (small)": "small",
+    "Précise (medium)": "medium",
+}
+
+STYLE_LABYRINTHE = "Sous titre Labyrinthe"
+STYLE_CLASSIC = "Classique blanc"
+SUBTITLE_STYLES: list[str] = [STYLE_LABYRINTHE, STYLE_CLASSIC]
+
+# Couleurs du style "Sous titre Labyrinthe"
+LABYRINTHE_FONT_FILE = "Trocchi-Regular.ttf"
+LABYRINTHE_FONT_NAME = "Trocchi"
+LABYRINTHE_BG_HEX = "F6EBD5"  # Fond beige crème / parchemin clair
+LABYRINTHE_FG_HEX = "4E3524"  # Texte marron foncé / sépia
+
+ABBREVIATIONS = {
+    "mr.",
+    "mrs.",
+    "ms.",
+    "dr.",
+    "prof.",
+    "sr.",
+    "jr.",
+    "st.",
+    "vs.",
+    "etc.",
+    "e.g.",
+    "i.e.",
+    "u.s.",
+    "u.k.",
+    "p.",
+    "cf.",
+    "m.",
+    "mme.",
+    "mlle.",
+    "av.",
+    "bd.",
+    "ex.",
+    "vol.",
+    "ch.",
+}
+
+ProgressCallback = Callable[[float, str], None]
+
+
+class CancelledError(Exception):
+    """Levée lorsque l'utilisateur annule le traitement en cours."""
+
+
+@dataclass
+class Sentence:
+    start: float
+    end: float
+    text: str
+
+
+@dataclass
+class ProcessResult:
+    source_lang: str
+    target_lang: str
+    sentence_count: int
+    cue_count: int
+    srt_path: Path
+    final_path: Path
+
+
+def _check_cancel(cancel_event: threading.Event | None) -> None:
+    if cancel_event is not None and cancel_event.is_set():
+        raise CancelledError("Traitement annulé par l'utilisateur.")
+
+
+def find_ffmpeg() -> str | None:
+    exe_name = "ffmpeg.exe" if sys.platform == "win32" else "ffmpeg"
+    candidates: list[Path] = []
+    if getattr(sys, "frozen", False):
+        candidates.append(Path(sys.executable).resolve().parent / exe_name)
+    meipass = getattr(sys, "_MEIPASS", None)
+    if meipass:
+        candidates.append(Path(meipass) / exe_name)
+    candidates.append(Path(__file__).resolve().parent / exe_name)
+
+    for path in candidates:
+        if path.is_file():
+            return str(path)
+    return shutil.which("ffmpeg")
+
+
+def find_font(filename: str = LABYRINTHE_FONT_FILE) -> Path | None:
+    candidates: list[Path] = []
+    if getattr(sys, "frozen", False):
+        candidates.append(Path(sys.executable).resolve().parent / "fonts" / filename)
+    meipass = getattr(sys, "_MEIPASS", None)
+    if meipass:
+        candidates.append(Path(meipass) / "fonts" / filename)
+    candidates.append(Path(__file__).resolve().parent / "fonts" / filename)
+
+    for path in candidates:
+        if path.is_file():
+            return path
+    return None
+
+
+def _join_tokens(tokens: list[dict]) -> str:
+    parts: list[str] = []
+    for idx, tok in enumerate(tokens):
+        word = tok["word"]
+        if not word:
+            continue
+        if idx == 0:
+            parts.append(word.lstrip())
+        else:
+            prev = parts[-1]
+            if (
+                tok.get("new_segment")
+                and not prev.endswith(" ")
+                and not word.startswith(" ")
+                and word[0] not in ",.!?;:…'\")]}»"
+            ):
+                parts.append(" " + word)
+            else:
+                parts.append(word)
+    text = "".join(parts)
+    text = re.sub(r"\s+", " ", text).strip()
+    text = re.sub(r"\s+([,.!?;:…])", r"\1", text)
+    return text
+
+
+def _ends_sentence(word_text: str, next_tok: dict | None, pause_after: float) -> bool:
+    cleaned = word_text.strip()
+    if not cleaned:
+        return False
+    bare = re.sub(r'["\'»”\)\]]+$', "", cleaned)
+    if not bare:
+        return False
+    if bare.lower() in ABBREVIATIONS or re.match(r"^\d+\.$", bare):
+        return False
+    if re.match(r"^[A-ZÀ-ÖØ-Þ]\.$", bare):
+        return False
+    if bare.endswith("...") or bare.endswith("…"):
+        if next_tok is None or pause_after >= 0.6:
+            return True
+        nxt = next_tok["word"].strip().lstrip("\"'«“([")
+        return bool(nxt and nxt[0].isupper())
+    return bare[-1] in ".!?。？！"
+
+
+def reconstruct_sentences(words: list[dict]) -> list[Sentence]:
+    """Regroupe les mots horodatés en phrases complètes."""
+    if not words:
+        return []
+
+    sentences: list[Sentence] = []
+    buf: list[dict] = []
+
+    for i, tok in enumerate(words):
+        buf.append(tok)
+        next_tok = words[i + 1] if i + 1 < len(words) else None
+        pause_after = (next_tok["start"] - tok["end"]) if next_tok else 999.0
+
+        should_flush = False
+        if next_tok is None:
+            should_flush = True
+        elif _ends_sentence(tok["word"], next_tok, pause_after):
+            should_flush = True
+        elif pause_after >= 1.8 and len(buf) >= 3:
+            should_flush = True
+        elif len(buf) >= 45 and (
+            tok["word"].strip().endswith((",", ";", ":", "—")) or pause_after >= 0.45
+        ):
+            should_flush = True
+        elif len(buf) >= 65:
+            should_flush = True
+
+        if should_flush:
+            text = _join_tokens(buf)
+            if text:
+                start = max(0.0, float(buf[0]["start"]))
+                end = max(start + 0.25, float(buf[-1]["end"]))
+                sentences.append(Sentence(start=start, end=end, text=text))
+            buf = []
+
+    for i in range(len(sentences) - 1):
+        if sentences[i].end > sentences[i + 1].start - 0.02:
+            sentences[i].end = max(
+                sentences[i].start + 0.15, sentences[i + 1].start - 0.02
+            )
+    return sentences
+
+
+def _find_installed_translation(src: str, tgt: str):
+    installed = argostranslate.translate.get_installed_languages()
+    src_lang = next((l for l in installed if l.code == src), None)
+    tgt_lang = next((l for l in installed if l.code == tgt), None)
+    if src_lang and tgt_lang:
+        try:
+            translation = src_lang.get_translation(tgt_lang)
+            if translation is not None:
+                return translation
+        except Exception:
+            pass
+    return None
+
+
+def _install_argos_package(
+    from_code: str,
+    to_code: str,
+    available_packages: list,
+    status_cb: Callable[[str], None],
+) -> bool:
+    pkg = next(
+        (
+            p
+            for p in available_packages
+            if p.from_code == from_code and p.to_code == to_code
+        ),
+        None,
+    )
+    if not pkg:
+        return False
+    status_cb(f"Téléchargement du pack {from_code} → {to_code} (1re fois uniquement)…")
+    path = pkg.download()
+    argostranslate.package.install_from_path(path)
+    return True
+
+
+def ensure_argos_translation(src: str, tgt: str, status_cb: Callable[[str], None]):
+    if src == tgt:
+        return None
+    translation = _find_installed_translation(src, tgt)
+    if translation is not None:
+        return translation
+
+    status_cb("Vérification des packs de langues hors-ligne…")
+    argostranslate.package.update_package_index()
+    available = argostranslate.package.get_available_packages()
+
+    if not _install_argos_package(src, tgt, available, status_cb):
+        if src != "en" and _find_installed_translation(src, "en") is None:
+            _install_argos_package(src, "en", available, status_cb)
+        if tgt != "en" and _find_installed_translation("en", tgt) is None:
+            _install_argos_package("en", tgt, available, status_cb)
+
+    translation = _find_installed_translation(src, tgt)
+    if translation is None:
+        raise RuntimeError(
+            f"Aucun pack de traduction hors-ligne trouvé pour « {src} » → « {tgt} »."
+        )
+    return translation
+
+
+def _find_split_index(text: str) -> int | None:
+    length = len(text)
+    mid = length / 2
+    lo = int(length * 0.25)
+    hi = int(length * 0.75)
+
+    def closest(candidates: list[int]) -> int | None:
+        valid = [pos for pos in candidates if lo <= pos <= hi]
+        return min(valid, key=lambda p: abs(p - mid)) if valid else None
+
+    idx = closest([m.end() for m in re.finditer(r"[.!?;:…—]\s+", text)])
+    if idx is not None:
+        return idx
+    idx = closest([m.end() for m in re.finditer(r",\s+", text)])
+    if idx is not None:
+        return idx
+    conj_pattern = (
+        r"\s+(?:et|mais|que|qui|parce que|donc|car|ou|puis|"
+        r"and|but|because|so|which|that|or)\s+"
+    )
+    idx = closest([m.start() for m in re.finditer(conj_pattern, text, re.IGNORECASE)])
+    if idx is not None:
+        return idx
+    spaces = [m.start() for m in re.finditer(r"\s+", text)]
+    return min(spaces, key=lambda p: abs(p - mid)) if spaces else None
+
+
+def _chunk_text(text: str, max_chars: int = 84) -> list[str]:
+    text = re.sub(r"\s+", " ", text).strip()
+    if not text:
+        return []
+    if len(text) <= max_chars:
+        return [text]
+    idx = _find_split_index(text)
+    if idx is None or idx <= 0 or idx >= len(text) - 1:
+        return [text]
+    left = text[:idx].strip()
+    right = text[idx:].strip()
+    if not left or not right or left == text or right == text:
+        return [text]
+    return _chunk_text(left, max_chars) + _chunk_text(right, max_chars)
+
+
+def wrap_two_lines(text: str, max_line: int = 42) -> str:
+    text = re.sub(r"\s+", " ", text).strip()
+    if len(text) <= max_line:
+        return text
+    words = text.split(" ")
+    if len(words) == 1:
+        return text
+
+    best_idx = 1
+    best_score = float("inf")
+    for i in range(1, len(words)):
+        left = " ".join(words[:i])
+        right = " ".join(words[i:])
+        overflow = max(0, len(left) - max_line) + max(0, len(right) - max_line)
+        balance = abs(len(left) - len(right))
+        punct_bonus = -8 if left.endswith((",", ";", ":", "—", "-")) else 0
+        orphan_penalty = (
+            15 if len(words[i - 1]) <= 2 and not left.endswith((",", ";", ":")) else 0
+        )
+        score = overflow * 100 + balance + punct_bonus + orphan_penalty
+        if score < best_score:
+            best_score = score
+            best_idx = i
+
+    return " ".join(words[:best_idx]) + "\n" + " ".join(words[best_idx:])
+
+
+def build_srt_entries(
+    sentences: list[Sentence], max_cue_chars: int = 84, max_line: int = 42
+) -> list[Sentence]:
+    entries: list[Sentence] = []
+    for sent in sentences:
+        chunks = _chunk_text(sent.text, max_chars=max_cue_chars)
+        if not chunks:
+            continue
+        if len(chunks) == 1:
+            entries.append(
+                Sentence(sent.start, sent.end, wrap_two_lines(chunks[0], max_line))
+            )
+            continue
+
+        total_chars = sum(len(c) for c in chunks) or 1
+        total_dur = max(0.4 * len(chunks), sent.end - sent.start)
+        cursor = sent.start
+
+        for idx, chunk in enumerate(chunks):
+            weight = len(chunk) / total_chars
+            dur = total_dur * weight
+            cue_start = cursor
+            cue_end = (
+                max(cue_start + 0.3, sent.end)
+                if idx == len(chunks) - 1
+                else cue_start + max(0.3, dur - 0.02)
+            )
+            entries.append(
+                Sentence(cue_start, cue_end, wrap_two_lines(chunk, max_line))
+            )
+            cursor = cue_end + 0.02
+
+    for i in range(len(entries) - 1):
+        if entries[i].end > entries[i + 1].start - 0.02:
+            entries[i].end = max(entries[i].start + 0.15, entries[i + 1].start - 0.02)
+    return entries
+
+
+def format_srt_time(seconds: float) -> str:
+    total_ms = int(round(max(0.0, seconds) * 1000))
+    hours, rem = divmod(total_ms, 3_600_000)
+    minutes, rem = divmod(rem, 60_000)
+    secs, ms = divmod(rem, 1000)
+    return f"{hours:02d}:{minutes:02d}:{secs:02d},{ms:03d}"
+
+
+def format_ass_time(seconds: float) -> str:
+    total_cs = int(round(max(0.0, seconds) * 100))
+    hours, rem = divmod(total_cs, 360_000)
+    minutes, rem = divmod(rem, 6_000)
+    secs, cs = divmod(rem, 100)
+    return f"{hours}:{minutes:02d}:{secs:02d}.{cs:02d}"
+
+
+def write_srt(entries: list[Sentence], out_path: Path) -> None:
+    lines: list[str] = []
+    for idx, entry in enumerate(entries, start=1):
+        lines.append(
+            f"{idx}\n"
+            f"{format_srt_time(entry.start)} --> {format_srt_time(entry.end)}\n"
+            f"{entry.text}\n"
+        )
+    out_path.write_text("\n".join(lines), encoding="utf-8", newline="\n")
+
+
+def _hex_to_ass_bgr(hex_rgb: str) -> str:
+    h = hex_rgb.lstrip("#")
+    return f"{h[4:6]}{h[2:4]}{h[0:2]}".upper()
+
+
+def _escape_ass_text(text: str) -> str:
+    text = text.replace("{", "(").replace("}", ")").replace("\\", "/")
+    return re.sub(r"(?<=\w)'", "’", text)
+
+
+def _build_stepped_box_path(rects: list[tuple[int, int, int, int]]) -> str:
+    """Construit un polygone vectoriel ASS continu pour 1 ou plusieurs lignes."""
+    pts: list[tuple[int, int]] = []
+    for _xl, xr, yt, yb in rects:
+        pts.append((xr, yt))
+        pts.append((xr, yb))
+    for xl, _xr, yt, yb in reversed(rects):
+        pts.append((xl, yb))
+        pts.append((xl, yt))
+
+    dedup: list[tuple[int, int]] = []
+    for p in pts:
+        if not dedup or dedup[-1] != p:
+            dedup.append(p)
+    if len(dedup) > 1 and dedup[0] == dedup[-1]:
+        dedup.pop()
+
+    x0, y0 = dedup[0]
+    rest = " ".join(f"{x} {y}" for x, y in dedup[1:])
+    return f"m {x0} {y0} l {rest}"
+
+
+def write_labyrinthe_ass(
+    entries: list[Sentence],
+    out_path: Path,
+    video_w: int,
+    video_h: int,
+    font_path: Path,
+    font_size_ref: int = 18,
+) -> None:
+    """Génère un fichier .ass avec encadré beige en escalier et police Trocchi."""
+    play_x = max(320, int(video_w))
+    play_y = max(240, int(video_h))
+
+    # Taille 18 sur la grille de référence PlayResY=288 de libass/FFmpeg
+    base_fs = max(16, int(round(play_y * (font_size_ref / 288.0))))
+    margin_v = max(12, int(round(play_y * (20.0 / 288.0))))
+
+    # Calibration de l'échelle entre la métrique Pillow et libass
+    probe_font = ImageFont.truetype(str(font_path), 1000)
+    ascent, descent = probe_font.getmetrics()
+    pil_scale = 1000.0 / max(1, ascent + descent)
+    font_cache: dict[int, ImageFont.FreeTypeFont] = {}
+
+    def get_pil_font(ass_fs: int) -> ImageFont.FreeTypeFont:
+        if ass_fs not in font_cache:
+            pil_size = max(10, int(round(ass_fs * pil_scale)))
+            font_cache[ass_fs] = ImageFont.truetype(str(font_path), pil_size)
+        return font_cache[ass_fs]
+
+    bg_bgr = _hex_to_ass_bgr(LABYRINTHE_BG_HEX)
+    fg_bgr = _hex_to_ass_bgr(LABYRINTHE_FG_HEX)
+    cx = play_x / 2.0
+    max_allowed_w = play_x * 0.92
+
+    header = [
+        "[Script Info]",
+        "ScriptType: v4.00+",
+        f"PlayResX: {play_x}",
+        f"PlayResY: {play_y}",
+        "WrapStyle: 2",
+        "ScaledBorderAndShadow: yes",
+        "YCbCr Matrix: TV.709",
+        "",
+        "[V4+ Styles]",
+        "Format: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, "
+        "OutlineColour, BackColour, Bold, Italic, Underline, StrikeOut, "
+        "ScaleX, ScaleY, Spacing, Angle, BorderStyle, Outline, Shadow, "
+        "Alignment, MarginL, MarginR, MarginV, Encoding",
+        f"Style: LabBox,{LABYRINTHE_FONT_NAME},{base_fs},&H00{bg_bgr},&H00{bg_bgr},"
+        "&H00000000,&H00000000,0,0,0,0,100,100,0,0,1,0,0,7,0,0,0,1",
+        f"Style: LabText,{LABYRINTHE_FONT_NAME},{base_fs},&H00{fg_bgr},&H00{fg_bgr},"
+        "&H00000000,&H00000000,0,0,0,0,100,100,0,0,1,0,0,5,0,0,0,1",
+        "",
+        "[Events]",
+        "Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text",
+    ]
+
+    events: list[str] = []
+    for entry in entries:
+        raw_lines = [ln.strip() for ln in entry.text.splitlines() if ln.strip()]
+        if not raw_lines:
+            continue
+
+        clean_lines = [_escape_ass_text(ln) for ln in raw_lines]
+        cue_fs = base_fs
+        pil_font = get_pil_font(cue_fs)
+        pad_x = max(8, int(round(cue_fs * 0.40)))
+        widths = [pil_font.getlength(ln) * 1.02 for ln in clean_lines]
+        widest = max(widths) + 2 * pad_x
+
+        # Réduit légèrement si une ligne très longue (ou vidéo verticale 9:16) dépasse 92 %
+        if widest > max_allowed_w:
+            ratio = max_allowed_w / widest
+            cue_fs = max(14, int(cue_fs * ratio))
+            pil_font = get_pil_font(cue_fs)
+            pad_x = max(6, int(round(cue_fs * 0.40)))
+            widths = [pil_font.getlength(ln) * 1.02 for ln in clean_lines]
+
+        pad_top = max(4, int(round(cue_fs * 0.14)))
+        pad_bot = max(4, int(round(cue_fs * 0.16)))
+        line_step = max(cue_fs, int(round(cue_fs * 1.00)))
+        n = len(clean_lines)
+
+        block_bottom = play_y - margin_v
+        centers_y: list[float] = []
+        for i in range(n):
+            dist_from_bottom = (n - 1 - i) * line_step + (line_step / 2.0)
+            centers_y.append(block_bottom - pad_bot - dist_from_bottom)
+
+        y_edges: list[int] = [int(round(centers_y[0] - line_step / 2.0 - pad_top))]
+        for i in range(n - 1):
+            y_edges.append(int(round((centers_y[i] + centers_y[i + 1]) / 2.0)))
+        y_edges.append(int(round(block_bottom)))
+
+        rects: list[tuple[int, int, int, int]] = []
+        for i, w in enumerate(widths):
+            half_w = (w / 2.0) + pad_x
+            xl = max(0, int(round(cx - half_w)))
+            xr = min(play_x, int(round(cx + half_w)))
+            rects.append((xl, xr, y_edges[i], y_edges[i + 1]))
+
+        start_s = format_ass_time(entry.start)
+        end_s = format_ass_time(entry.end)
+        path = _build_stepped_box_path(rects)
+
+        events.append(
+            f"Dialogue: 0,{start_s},{end_s},LabBox,,0,0,0,,"
+            f"{{\\an7\\pos(0,0)\\bord0\\shad0\\1c&H{bg_bgr}&\\p1}}{path}{{\\p0}}"
+        )
+        cx_i = int(round(cx))
+        for ln, cy in zip(clean_lines, centers_y):
+            cy_i = int(round(cy))
+            events.append(
+                f"Dialogue: 1,{start_s},{end_s},LabText,,0,0,0,,"
+                f"{{\\an5\\pos({cx_i},{cy_i})\\fs{cue_fs}\\bord0\\shad0\\1c&H{fg_bgr}&}}{ln}"
+            )
+
+    out_path.write_text(
+        "\n".join(header + events) + "\n", encoding="utf-8", newline="\n"
+    )
+
+
+def get_video_dimensions(
+    video_path: Path, ffmpeg: str | None = None
+) -> tuple[int, int]:
+    """Détecte largeur x hauteur réelles (en tenant compte de la rotation vidéo)."""
+    try:
+        import av
+
+        with av.open(str(video_path)) as container:
+            v_stream = next((s for s in container.streams if s.type == "video"), None)
+            if v_stream is not None:
+                w = int(v_stream.codec_context.width or v_stream.width or 0)
+                h = int(v_stream.codec_context.height or v_stream.height or 0)
+                rot = 0
+                if getattr(v_stream, "metadata", None):
+                    try:
+                        rot = int(round(float(v_stream.metadata.get("rotate", 0))))
+                    except ValueError:
+                        rot = 0
+                if rot == 0 and getattr(v_stream, "side_data", None):
+                    sd = v_stream.side_data
+                    items = sd.values() if isinstance(sd, dict) else sd
+                    for item in items:
+                        angle = getattr(item, "rotation", None)
+                        if angle is not None:
+                            rot = int(round(float(angle)))
+                            break
+                if w > 0 and h > 0:
+                    return (h, w) if abs(rot) % 180 == 90 else (w, h)
+    except Exception:
+        pass
+
+    if ffmpeg:
+        try:
+            kwargs: dict = {
+                "capture_output": True,
+                "text": True,
+                "encoding": "utf-8",
+                "errors": "replace",
+            }
+            if sys.platform == "win32":
+                kwargs["creationflags"] = subprocess.CREATE_NO_WINDOW
+            proc = subprocess.run([ffmpeg, "-i", str(video_path)], **kwargs)
+            match = re.search(
+                r"Video:.*?,\s(\d{2,5})x(\d{2,5})(?=[\s,\[])", proc.stderr or ""
+            )
+            if match:
+                return int(match.group(1)), int(match.group(2))
+        except Exception:
+            pass
+
+    return 1920, 1080
+
+
+def _run_ffmpeg(
+    cmd: list[str],
+    cwd: str | None = None,
+    cancel_event: threading.Event | None = None,
+) -> None:
+    # Utilise un fichier temporaire pour stderr afin d'éviter tout blocage de pipe
+    with tempfile.TemporaryFile(mode="w+b") as err_file:
+        kwargs: dict = {
+            "stdout": subprocess.DEVNULL,
+            "stderr": err_file,
+        }
+        if cwd:
+            kwargs["cwd"] = cwd
+        if sys.platform == "win32":
+            kwargs["creationflags"] = subprocess.CREATE_NO_WINDOW
+
+        proc = subprocess.Popen(cmd, **kwargs)
+        while proc.poll() is None:
+            if cancel_event is not None and cancel_event.is_set():
+                proc.terminate()
+                try:
+                    proc.wait(timeout=3.0)
+                except subprocess.TimeoutExpired:
+                    proc.kill()
+                    proc.wait()
+                raise CancelledError("Encodage FFmpeg annulé par l'utilisateur.")
+            time.sleep(0.2)
+
+        if proc.returncode != 0:
+            err_file.seek(0)
+            stderr_text = err_file.read().decode("utf-8", errors="replace")
+            tail = stderr_text.strip()[-500:]
+            raise RuntimeError(f"Erreur FFmpeg :\n{tail}")
+
+
+def _safe_output_path(video_path: Path, suffix: str) -> Path:
+    candidate = video_path.with_name(f"{video_path.stem}{suffix}")
+    if candidate.resolve() == video_path.resolve():
+        candidate = video_path.with_name(f"{video_path.stem}_sous-titres{suffix}")
+    return candidate
+
+
+def mux_softsub_mkv(
+    ffmpeg: str,
+    video_path: Path,
+    srt_path: Path,
+    out_mkv: Path,
+    iso3: str,
+    label: str,
+    cancel_event: threading.Event | None = None,
+) -> None:
+    cmd = [
+        ffmpeg,
+        "-y",
+        "-i",
+        str(video_path.resolve()),
+        "-i",
+        str(srt_path.resolve()),
+        "-map",
+        "0:v",
+        "-map",
+        "0:a?",
+        "-map",
+        "1:0",
+        "-c",
+        "copy",
+        "-c:s",
+        "srt",
+        "-metadata:s:s:0",
+        f"language={iso3}",
+        "-metadata:s:s:0",
+        f"title={label}",
+        "-disposition:s:0",
+        "default",
+        str(out_mkv.resolve()),
+    ]
+    try:
+        _run_ffmpeg(cmd, cancel_event=cancel_event)
+    except CancelledError:
+        out_mkv.unlink(missing_ok=True)
+        raise
+
+
+def burn_hardsub_mp4(
+    ffmpeg: str,
+    video_path: Path,
+    srt_path: Path,
+    entries: list[Sentence],
+    out_mp4: Path,
+    subtitle_style: str,
+    cancel_event: threading.Event | None = None,
+) -> None:
+    with tempfile.TemporaryDirectory() as tmp:
+        tmp_dir = Path(tmp)
+
+        if subtitle_style == STYLE_LABYRINTHE:
+            font_path = find_font(LABYRINTHE_FONT_FILE)
+            if font_path is None:
+                raise FileNotFoundError(
+                    f"Police introuvable : fonts/{LABYRINTHE_FONT_FILE}\n"
+                    "Placez ce fichier dans le dossier fonts/ à côté du logiciel "
+                    "ou choisissez le style « Classique blanc »."
+                )
+            fonts_dir = tmp_dir / "fonts"
+            fonts_dir.mkdir(exist_ok=True)
+            tmp_font = fonts_dir / LABYRINTHE_FONT_FILE
+            shutil.copyfile(font_path, tmp_font)
+
+            video_w, video_h = get_video_dimensions(video_path, ffmpeg)
+            tmp_ass = tmp_dir / "translated.ass"
+            write_labyrinthe_ass(
+                entries=entries,
+                out_path=tmp_ass,
+                video_w=video_w,
+                video_h=video_h,
+                font_path=tmp_font,
+                font_size_ref=18,
+            )
+            vf_filter = "ass=translated.ass:fontsdir=fonts"
+        else:
+            tmp_srt = tmp_dir / "translated.srt"
+            shutil.copyfile(srt_path, tmp_srt)
+            style = (
+                "FontSize=18,PrimaryColour=&H00FFFFFF,OutlineColour=&H00000000,"
+                "BorderStyle=1,Outline=2,Shadow=1,MarginV=20"
+            )
+            vf_filter = f"subtitles=translated.srt:force_style='{style}'"
+
+        cmd = [
+            ffmpeg,
+            "-y",
+            "-i",
+            str(video_path.resolve()),
+            "-vf",
+            vf_filter,
+            "-c:v",
+            "libx264",
+            "-preset",
+            "fast",
+            "-crf",
+            "20",
+            "-c:a",
+            "aac",
+            "-b:a",
+            "192k",
+            "-movflags",
+            "+faststart",
+            str(out_mp4.resolve()),
+        ]
+        try:
+            _run_ffmpeg(cmd, cwd=str(tmp_dir), cancel_event=cancel_event)
+        except CancelledError:
+            out_mp4.unlink(missing_ok=True)
+            raise
+
+
+def process_video(
+    video_path: Path,
+    source_label: str,
+    target_label: str,
+    quality_label: str,
+    output_mode: str,
+    subtitle_style: str,
+    progress_cb: ProgressCallback,
+    cancel_event: threading.Event | None = None,
+) -> ProcessResult:
+    """Pipeline complet : transcription -> phrases -> traduction -> .srt / MKV / MP4."""
+    video_path = video_path.resolve()
+    if not video_path.is_file():
+        raise FileNotFoundError(f"Vidéo introuvable : {video_path}")
+
+    ffmpeg: str | None = None
+    if output_mode in ("MKV activable", "MP4 incrusté"):
+        ffmpeg = find_ffmpeg()
+        if not ffmpeg:
+            raise RuntimeError(
+                "FFmpeg est introuvable. Placez ffmpeg.exe dans le même dossier que "
+                "l'application (ou choisissez le mode « Fichier .srt »)."
+            )
+
+    if output_mode == "MP4 incrusté" and subtitle_style == STYLE_LABYRINTHE:
+        if find_font(LABYRINTHE_FONT_FILE) is None:
+            raise FileNotFoundError(
+                f"Police introuvable : fonts/{LABYRINTHE_FONT_FILE}\n"
+                "Placez Trocchi-Regular.ttf dans le dossier fonts/ ou sélectionnez "
+                "le style « Classique blanc »."
+            )
+
+    src_code = None if source_label == "Détection auto" else LANGUAGES[source_label][0]
+    tgt_code, tgt_iso3 = LANGUAGES[target_label]
+    model_size = WHISPER_MODELS[quality_label]
+
+    _check_cancel(cancel_event)
+    progress_cb(0.03, f"Chargement du modèle Whisper ({model_size})…")
+    cpu_threads = max(1, (os.cpu_count() or 4) - 1)
+    model = WhisperModel(
+        model_size,
+        device="cpu",
+        compute_type="int8",
+        cpu_threads=cpu_threads,
+    )
+
+    _check_cancel(cancel_event)
+    progress_cb(0.08, "Transcription audio en cours (mot par mot)…")
+    segments, info = model.transcribe(
+        str(video_path),
+        language=src_code,
+        word_timestamps=True,
+        vad_filter=True,
+        vad_parameters={"min_silence_duration_ms": 500},
+        beam_size=5,
+    )
+
+    duration = float(info.duration or 0.0)
+    words: list[dict] = []
+    for seg in segments:
+        _check_cancel(cancel_event)
+        if seg.words:
+            for w_idx, w in enumerate(seg.words):
+                words.append(
+                    {
+                        "word": w.word,
+                        "start": float(w.start),
+                        "end": float(w.end),
+                        "new_segment": (w_idx == 0),
+                    }
+                )
+        elif seg.text and seg.text.strip():
+            words.append(
+                {
+                    "word": seg.text.strip(),
+                    "start": float(seg.start),
+                    "end": float(seg.end),
+                    "new_segment": True,
+                }
+            )
+        if duration > 0:
+            ratio = min(1.0, float(seg.end) / duration)
+            progress_cb(
+                0.08 + ratio * 0.47,
+                f"Transcription : {int(ratio * 100)} % ({len(words)} mots)…",
+            )
+
+    if not words:
+        raise RuntimeError("Aucune parole détectée dans cette vidéo.")
+
+    _check_cancel(cancel_event)
+    detected_lang = (src_code or info.language or "en").lower().split("-")[0]
+    progress_cb(0.56, "Reconstruction des phrases complètes…")
+    sentences = reconstruct_sentences(words)
+
+    translated_sentences: list[Sentence] = []
+    if detected_lang == tgt_code:
+        translated_sentences = sentences
+        progress_cb(0.90, "Même langue détectée : mise en forme des phrases…")
+    else:
+        translator = ensure_argos_translation(
+            detected_lang, tgt_code, lambda msg: progress_cb(0.58, msg)
+        )
+        total = len(sentences)
+        for idx, sent in enumerate(sentences, start=1):
+            _check_cancel(cancel_event)
+            translated_text = translator.translate(sent.text).strip()
+            translated_sentences.append(
+                Sentence(sent.start, sent.end, translated_text or sent.text)
+            )
+            ratio = idx / total
+            progress_cb(
+                0.60 + ratio * 0.30,
+                f"Traduction phrase par phrase : {idx} / {total}…",
+            )
+
+    _check_cancel(cancel_event)
+    progress_cb(0.91, "Découpage lisible et écriture du fichier .srt…")
+    entries = build_srt_entries(translated_sentences)
+    srt_path = _safe_output_path(video_path, f".{tgt_code}.srt")
+    write_srt(entries, srt_path)
+    final_path = srt_path
+
+    if output_mode == "MKV activable" and ffmpeg:
+        progress_cb(0.94, "Intégration de la piste sous-titres dans le MKV…")
+        final_path = _safe_output_path(video_path, f".{tgt_code}.mkv")
+        mux_softsub_mkv(
+            ffmpeg,
+            video_path,
+            srt_path,
+            final_path,
+            tgt_iso3,
+            target_label,
+            cancel_event=cancel_event,
+        )
+    elif output_mode == "MP4 incrusté" and ffmpeg:
+        progress_cb(
+            0.94,
+            f"Incrustation des sous-titres ({subtitle_style}) dans le MP4…",
+        )
+        final_path = _safe_output_path(video_path, f".{tgt_code}.sous-titres.mp4")
+        burn_hardsub_mp4(
+            ffmpeg=ffmpeg,
+            video_path=video_path,
+            srt_path=srt_path,
+            entries=entries,
+            out_mp4=final_path,
+            subtitle_style=subtitle_style,
+            cancel_event=cancel_event,
+        )
+
+    progress_cb(1.0, f"Terminé ! {len(sentences)} phrases → {final_path.name}")
+    return ProcessResult(
+        source_lang=detected_lang,
+        target_lang=tgt_code,
+        sentence_count=len(sentences),
+        cue_count=len(entries),
+        srt_path=srt_path,
+        final_path=final_path,
+    )
