@@ -18,18 +18,25 @@ if sys.platform == "win32" and getattr(sys, "frozen", False):
     if _dll_dirs:
         os.environ["PATH"] = os.pathsep.join(_dll_dirs + [os.environ.get("PATH", "")])
 
-
 import datetime
 import multiprocessing
 import queue
 import subprocess
-import sys
 import threading
 import traceback
-from pathlib import Path
 from tkinter import filedialog, messagebox
+from urllib.parse import unquote, urlparse
 
 import customtkinter as ctk
+
+try:
+    from tkinterdnd2 import DND_FILES, TkinterDnD
+
+    _DND_IMPORTED = True
+except Exception:
+    DND_FILES = None
+    TkinterDnD = None
+    _DND_IMPORTED = False
 
 from subtitle_engine import (
     LABYRINTHE_FONT_FILE,
@@ -45,6 +52,7 @@ from subtitle_engine import (
 )
 
 APP_TITLE = "Du Labyrinthe aux Hypothèses - Traducteur"
+VIDEO_EXTENSIONS = {".mp4", ".mkv", ".avi", ".mov", ".webm", ".wmv", ".m4v", ".flv"}
 
 
 # Évite les plantages de stdout/stderr avec PyInstaller --windowed
@@ -97,15 +105,36 @@ def _install_global_error_hooks() -> None:
     threading.excepthook = _thread_hook
 
 
-class SubtitleTranslatorApp(ctk.CTk):
+if _DND_IMPORTED and TkinterDnD is not None:
+
+    class _AppBase(ctk.CTk, TkinterDnD.DnDWrapper):
+        pass
+
+else:
+
+    class _AppBase(ctk.CTk):
+        pass
+
+
+class SubtitleTranslatorApp(_AppBase):
     def __init__(self) -> None:
         super().__init__()
+
+        self._dnd_enabled = False
+        if _DND_IMPORTED and TkinterDnD is not None:
+            try:
+                self.TkdndVersion = TkinterDnD._require(self)
+                self._dnd_enabled = True
+            except Exception:
+                log_error("Initialisation glisser-déposer", traceback.format_exc())
+                self._dnd_enabled = False
+
         ctk.set_appearance_mode("System")
         ctk.set_default_color_theme("blue")
 
         self.title(APP_TITLE)
-        self.geometry("690x540")
-        self.minsize(640, 510)
+        self.geometry("690x560")
+        self.minsize(640, 530)
 
         self.video_path: Path | None = None
         self.last_output: Path | None = None
@@ -114,8 +143,8 @@ class SubtitleTranslatorApp(ctk.CTk):
         self.is_running = False
 
         self._build_ui()
+        self._register_window_drop_zone()
         self._on_mode_change(self.mode_var.get())
-        self.after(100, self._poll_queue)
         self.after(100, self._poll_queue)
         if len(sys.argv) > 1:
             candidate = Path(sys.argv[1])
@@ -146,25 +175,53 @@ class SubtitleTranslatorApp(ctk.CTk):
             text_color=("gray35", "gray70"),
         ).pack(anchor="w", pady=(2, 18))
 
-        # Clic 1 : choix de la vidéo
-        file_row = ctk.CTkFrame(container)
-        file_row.pack(fill="x", pady=(0, 14))
+        # Clic 1 / Glisser-déposer : choix de la vidéo
+        self._default_drop_border = ("gray65", "gray38")
+        self.file_row = ctk.CTkFrame(
+            container,
+            border_width=2,
+            border_color=self._default_drop_border,
+            corner_radius=10,
+        )
+        self.file_row.pack(fill="x", pady=(0, 14))
+        self._default_drop_fg = self.file_row.cget("fg_color")
+
+        file_inner = ctk.CTkFrame(self.file_row, fg_color="transparent")
+        file_inner.pack(fill="x", padx=12, pady=12)
+
         self.pick_btn = ctk.CTkButton(
-            file_row,
+            file_inner,
             text="1. Choisir une vidéo…",
             width=185,
             height=38,
             command=self._choose_video,
         )
-        self.pick_btn.pack(side="left", padx=12, pady=12)
+        self.pick_btn.pack(side="left")
+
+        file_text_box = ctk.CTkFrame(file_inner, fg_color="transparent")
+        file_text_box.pack(side="left", fill="x", expand=True, padx=(14, 4))
 
         self.file_label = ctk.CTkLabel(
-            file_row,
+            file_text_box,
             text="Aucune vidéo sélectionnée",
             anchor="w",
-            text_color=("gray35", "gray70"),
+            text_color=("gray25", "gray80"),
         )
-        self.file_label.pack(side="left", fill="x", expand=True, padx=(4, 12))
+        self.file_label.pack(fill="x")
+
+        hint_text = (
+            "Ou glissez-déposez une vidéo n'importe où dans la fenêtre"
+            if self._dnd_enabled
+            else "Formats acceptés : mp4, mkv, webm, mov, avi…"
+        )
+        self.drop_hint_label = ctk.CTkLabel(
+            file_text_box,
+            text=hint_text,
+            anchor="w",
+            font=ctk.CTkFont(size=11),
+            text_color=("gray45", "gray60"),
+        )
+        self.drop_hint_label.pack(fill="x")
 
         # Langues & qualité Whisper
         opts_frame = ctk.CTkFrame(container)
@@ -276,6 +333,86 @@ class SubtitleTranslatorApp(ctk.CTk):
         )
         self.open_btn.pack(anchor="e")
 
+    def _register_window_drop_zone(self) -> None:
+        if not self._dnd_enabled or DND_FILES is None:
+            return
+        try:
+            self.drop_target_register(DND_FILES)
+            self.dnd_bind("<<DragEnter>>", self._on_drag_enter)
+            self.dnd_bind("<<DragLeave>>", self._on_drag_leave)
+            self.dnd_bind("<<Drop>>", self._on_drop_file)
+        except Exception:
+            log_error("Enregistrement zone glisser-déposer", traceback.format_exc())
+            self._dnd_enabled = False
+
+    def _reset_drop_zone_style(self) -> None:
+        self.file_row.configure(
+            border_color=self._default_drop_border,
+            fg_color=self._default_drop_fg,
+        )
+
+    def _on_drag_enter(self, event):
+        if not self.is_running:
+            self.file_row.configure(
+                border_color=("#1f6aa5", "#3B8ED0"),
+                fg_color=("gray88", "gray20"),
+            )
+        return getattr(event, "action", None)
+
+    def _on_drag_leave(self, _event) -> None:
+        self._reset_drop_zone_style()
+
+    @staticmethod
+    def _parse_dropped_path(raw: str) -> Path | None:
+        cleaned = raw.strip()
+        if cleaned.startswith("{") and cleaned.endswith("}"):
+            cleaned = cleaned[1:-1]
+        if cleaned.startswith("file://"):
+            parsed = urlparse(cleaned)
+            path_str = unquote(parsed.path)
+            if (
+                sys.platform == "win32"
+                and path_str.startswith("/")
+                and len(path_str) > 2
+                and path_str[2] == ":"
+            ):
+                path_str = path_str[1:]
+            return Path(path_str)
+        return Path(cleaned) if cleaned else None
+
+    def _on_drop_file(self, event):
+        self._reset_drop_zone_style()
+        if self.is_running:
+            return getattr(event, "action", None)
+
+        raw_data = getattr(event, "data", "") or ""
+        try:
+            raw_paths = self.tk.splitlist(raw_data)
+        except Exception:
+            raw_paths = (raw_data,)
+
+        if not raw_paths:
+            return getattr(event, "action", None)
+
+        candidate = self._parse_dropped_path(str(raw_paths[0]))
+        if (
+            candidate is not None
+            and candidate.is_file()
+            and candidate.suffix.lower() in VIDEO_EXTENSIONS
+        ):
+            self._preload_video(
+                candidate,
+                "Vidéo déposée. Cliquez sur « Traduire les sous-titres ».",
+            )
+        else:
+            self.status_label.configure(
+                text=(
+                    "Fichier non pris en charge : déposez une vidéo "
+                    "(.mp4, .mkv, .webm, .mov, .avi, .m4v, .flv, .wmv)."
+                )
+            )
+        return getattr(event, "action", None)
+
     def _on_mode_change(self, selected_mode: str) -> None:
         if self.is_running:
             return
@@ -296,23 +433,24 @@ class SubtitleTranslatorApp(ctk.CTk):
         )
         if not path_str:
             return
-        self.video_path = Path(path_str)
-        name = self.video_path.name
-        if len(name) > 52:
-            name = name[:26] + "…" + name[-22:]
-        self.file_label.configure(text=name, text_color=("gray10", "gray95"))
-        self.status_label.configure(
-            text="Vidéo prête. Cliquez sur « Traduire les sous-titres »."
+        self._preload_video(
+            Path(path_str),
+            "Vidéo prête. Cliquez sur « Traduire les sous-titres ».",
         )
 
-    def _preload_video(self, path: Path) -> None:
+    def _preload_video(self, path: Path, status_text: str | None = None) -> None:
         self.video_path = path.resolve()
         name = self.video_path.name
         if len(name) > 52:
             name = name[:26] + "…" + name[-22:]
         self.file_label.configure(text=name, text_color=("gray10", "gray95"))
+        if self._dnd_enabled:
+            self.drop_hint_label.configure(
+                text="Glissez-déposez une autre vidéo pour remplacer"
+            )
         self.status_label.configure(
-            text="Vidéo chargée depuis le Téléchargeur. Cliquez sur « Traduire les sous-titres »."
+            text=status_text
+            or "Vidéo chargée depuis le Téléchargeur. Cliquez sur « Traduire les sous-titres »."
         )
 
     def _set_controls_state(self, running: bool) -> None:
@@ -323,6 +461,7 @@ class SubtitleTranslatorApp(ctk.CTk):
         self.qual_menu.configure(state=state)
         self.mode_seg.configure(state=state)
         if running:
+            self._reset_drop_zone_style()
             self.style_menu.configure(state="disabled")
             self.style_label.configure(text_color=("gray55", "gray45"))
             self.run_btn.configure(
