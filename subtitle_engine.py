@@ -17,6 +17,71 @@ import argostranslate.translate
 from faster_whisper import WhisperModel
 from PIL import ImageFont
 
+import av
+
+# Compatibilité entre faster-whisper et les versions récentes de PyAV (sans metadata_errors)
+if not getattr(av.open, "_labyrinthe_patched", False):
+    _orig_av_open = av.open
+
+    def _compat_av_open(*args, **kwargs):
+        try:
+            return _orig_av_open(*args, **kwargs)
+        except TypeError as exc:
+            if "metadata_errors" in kwargs and "metadata_errors" in str(exc):
+                kwargs = dict(kwargs)
+                kwargs.pop("metadata_errors", None)
+                return _orig_av_open(*args, **kwargs)
+            raise
+
+    _compat_av_open._labyrinthe_patched = True  # type: ignore[attr-defined]
+    av.open = _compat_av_open
+
+import pickle
+import torch
+
+# Compatibilité Argos Translate (anciens modèles Stanza .pt) / PyTorch 2.6+
+if not getattr(torch.load, "_labyrinthe_patched", False):
+    _orig_torch_load = torch.load
+
+    def _is_argos_stanza_file(target) -> bool:
+        raw = (
+            target
+            if isinstance(target, (str, os.PathLike))
+            else getattr(target, "name", None)
+        )
+        if not isinstance(raw, (str, os.PathLike)):
+            return False
+        norm = os.fspath(raw).replace("\\", "/").lower()
+        return (
+            "/argos-translate/packages/" in norm
+            and "/stanza/" in norm
+            and norm.endswith(".pt")
+        )
+
+    def _compat_torch_load(*args, **kwargs):
+        try:
+            return _orig_torch_load(*args, **kwargs)
+        except pickle.UnpicklingError as exc:
+            msg = str(exc)
+            target = args[0] if args else kwargs.get("f")
+            if (
+                kwargs.get("weights_only") is not False
+                and _is_argos_stanza_file(target)
+                and ("weights_only" in msg or "zipfile" in msg)
+            ):
+                if hasattr(target, "seek"):
+                    try:
+                        target.seek(0)
+                    except Exception:
+                        pass
+                patched_kwargs = dict(kwargs)
+                patched_kwargs["weights_only"] = False
+                return _orig_torch_load(*args, **patched_kwargs)
+            raise
+
+    _compat_torch_load._labyrinthe_patched = True  # type: ignore[attr-defined]
+    torch.load = _compat_torch_load
+
 # Nom affiché -> (code ISO 639-1 pour Whisper/Argos, code ISO 639-2 pour MKV)
 LANGUAGES: dict[str, tuple[str, str]] = {
     "Français": ("fr", "fre"),
@@ -461,15 +526,16 @@ def write_labyrinthe_ass(
     font_path: Path,
     font_size_ref: int = 18,
 ) -> None:
-    """Génère un fichier .ass avec encadré beige en escalier et police Trocchi."""
+    """Génère un fichier .ass avec encadré beige en escalier rendu directement par libass."""
     play_x = max(320, int(video_w))
     play_y = max(240, int(video_h))
 
-    # Taille 18 sur la grille de référence PlayResY=288 de libass/FFmpeg
-    base_fs = max(16, int(round(play_y * (font_size_ref / 288.0))))
-    margin_v = max(12, int(round(play_y * (20.0 / 288.0))))
+    # Évite une taille 18 démesurée sur les vidéos verticales (ex. 9:16)
+    ref_h = min(play_y, int(round(play_x * 0.90)))
+    base_fs = max(16, int(round(ref_h * (font_size_ref / 288.0))))
+    margin_v = max(16, int(round(play_y * (20.0 / 288.0))))
 
-    # Calibration de l'échelle entre la métrique Pillow et libass
+    # Estimation prudente avec marge de sécurité pour empêcher tout débordement latéral
     probe_font = ImageFont.truetype(str(font_path), 1000)
     ascent, descent = probe_font.getmetrics()
     pil_scale = 1000.0 / max(1, ascent + descent)
@@ -483,8 +549,9 @@ def write_labyrinthe_ass(
 
     bg_bgr = _hex_to_ass_bgr(LABYRINTHE_BG_HEX)
     fg_bgr = _hex_to_ass_bgr(LABYRINTHE_FG_HEX)
-    cx = play_x / 2.0
-    max_allowed_w = play_x * 0.92
+    cx_i = int(round(play_x / 2.0))
+    max_allowed_w = play_x * 0.88
+    base_pad_y = max(4, int(round(base_fs * 0.17)))
 
     header = [
         "[Script Info]",
@@ -500,8 +567,9 @@ def write_labyrinthe_ass(
         "OutlineColour, BackColour, Bold, Italic, Underline, StrikeOut, "
         "ScaleX, ScaleY, Spacing, Angle, BorderStyle, Outline, Shadow, "
         "Alignment, MarginL, MarginR, MarginV, Encoding",
+        # BorderStyle=3 : libass ajuste automatiquement la boîte beige au texte réel
         f"Style: LabBox,{LABYRINTHE_FONT_NAME},{base_fs},&H00{bg_bgr},&H00{bg_bgr},"
-        "&H00000000,&H00000000,0,0,0,0,100,100,0,0,1,0,0,7,0,0,0,1",
+        f"&H00{bg_bgr},&H00{bg_bgr},0,0,0,0,100,100,0,0,3,{base_pad_y},0,5,0,0,0,1",
         f"Style: LabText,{LABYRINTHE_FONT_NAME},{base_fs},&H00{fg_bgr},&H00{fg_bgr},"
         "&H00000000,&H00000000,0,0,0,0,100,100,0,0,1,0,0,5,0,0,0,1",
         "",
@@ -518,55 +586,38 @@ def write_labyrinthe_ass(
         clean_lines = [_escape_ass_text(ln) for ln in raw_lines]
         cue_fs = base_fs
         pil_font = get_pil_font(cue_fs)
-        pad_x = max(8, int(round(cue_fs * 0.40)))
-        widths = [pil_font.getlength(ln) * 1.02 for ln in clean_lines]
-        widest = max(widths) + 2 * pad_x
+        pad_x = max(8, int(round(cue_fs * 0.36)))
+        widest = max(pil_font.getlength(ln) for ln in clean_lines) * 1.15 + 2 * pad_x
 
-        # Réduit légèrement si une ligne très longue (ou vidéo verticale 9:16) dépasse 92 %
         if widest > max_allowed_w:
             ratio = max_allowed_w / widest
             cue_fs = max(14, int(cue_fs * ratio))
-            pil_font = get_pil_font(cue_fs)
-            pad_x = max(6, int(round(cue_fs * 0.40)))
-            widths = [pil_font.getlength(ln) * 1.02 for ln in clean_lines]
+            pad_x = max(6, int(round(cue_fs * 0.36)))
 
-        pad_top = max(4, int(round(cue_fs * 0.14)))
-        pad_bot = max(4, int(round(cue_fs * 0.16)))
-        line_step = max(cue_fs, int(round(cue_fs * 1.00)))
+        pad_y = max(4, int(round(cue_fs * 0.17)))
+        line_step = max(cue_fs, int(round(cue_fs * 1.02)))
         n = len(clean_lines)
 
-        block_bottom = play_y - margin_v
-        centers_y: list[float] = []
-        for i in range(n):
-            dist_from_bottom = (n - 1 - i) * line_step + (line_step / 2.0)
-            centers_y.append(block_bottom - pad_bot - dist_from_bottom)
-
-        y_edges: list[int] = [int(round(centers_y[0] - line_step / 2.0 - pad_top))]
-        for i in range(n - 1):
-            y_edges.append(int(round((centers_y[i] + centers_y[i + 1]) / 2.0)))
-        y_edges.append(int(round(block_bottom)))
-
-        rects: list[tuple[int, int, int, int]] = []
-        for i, w in enumerate(widths):
-            half_w = (w / 2.0) + pad_x
-            xl = max(0, int(round(cx - half_w)))
-            xr = min(play_x, int(round(cx + half_w)))
-            rects.append((xl, xr, y_edges[i], y_edges[i + 1]))
-
+        cy_last = play_y - margin_v - (cue_fs / 2.0) - pad_y
+        centers_y = [cy_last - (n - 1 - i) * line_step for i in range(n)]
         start_s = format_ass_time(entry.start)
         end_s = format_ass_time(entry.end)
-        path = _build_stepped_box_path(rects)
 
-        events.append(
-            f"Dialogue: 0,{start_s},{end_s},LabBox,,0,0,0,,"
-            f"{{\\an7\\pos(0,0)\\bord0\\shad0\\1c&H{bg_bgr}&\\p1}}{path}{{\\p0}}"
-        )
-        cx_i = int(round(cx))
+        # Calque 0 : boîtes beiges chevauchantes (aucune fente entre les lignes)
+        for ln, cy in zip(clean_lines, centers_y):
+            cy_i = int(round(cy))
+            events.append(
+                f"Dialogue: 0,{start_s},{end_s},LabBox,,0,0,0,,"
+                f"{{\\an5\\pos({cx_i},{cy_i})\\fs{cue_fs}\\xbord{pad_x}\\ybord{pad_y}\\shad0"
+                f"\\1c&H{bg_bgr}&\\3c&H{bg_bgr}&\\4c&H{bg_bgr}&}}{ln}"
+            )
+        # Calque 1 : texte sépia centré exactement aux mêmes coordonnées
         for ln, cy in zip(clean_lines, centers_y):
             cy_i = int(round(cy))
             events.append(
                 f"Dialogue: 1,{start_s},{end_s},LabText,,0,0,0,,"
-                f"{{\\an5\\pos({cx_i},{cy_i})\\fs{cue_fs}\\bord0\\shad0\\1c&H{fg_bgr}&}}{ln}"
+                f"{{\\an5\\pos({cx_i},{cy_i})\\fs{cue_fs}\\bord0\\shad0"
+                f"\\1c&H{fg_bgr}&}}{ln}"
             )
 
     out_path.write_text(
@@ -574,37 +625,100 @@ def write_labyrinthe_ass(
     )
 
 
+def _estimate_line_width(text: str, ass_fs: int) -> float:
+    units = 0.0
+    for ch in text:
+        if ch in "iljtf!.,:;'’| ":
+            units += 0.52
+        elif ch in "mwMW@%":
+            units += 1.32
+        elif ch.isupper():
+            units += 1.15
+        else:
+            units += 0.96
+    # Marge de sécurité compatible Arial (Windows) et DejaVu/Liberation Sans (Linux)
+    return units * 0.60 * (ass_fs * 0.88)
+
+
+def write_classic_ass(
+    entries: list[Sentence],
+    out_path: Path,
+    video_w: int,
+    video_h: int,
+    font_size_ref: int = 18,
+) -> None:
+    """Génère un fichier .ass classique (texte blanc, contour noir) adapté au format vidéo."""
+    play_x = max(320, int(video_w))
+    play_y = max(240, int(video_h))
+
+    # Garde une taille équilibrée en portrait (480x854 -> ~23 px) comme en paysage (1920x1080 -> ~68 px)
+    ref_h = min(play_y, int(round(play_x * 0.78)))
+    base_fs = max(16, int(round(ref_h * (font_size_ref / 288.0))))
+    margin_v = max(16, int(round(play_y * (20.0 / 288.0))))
+    base_outline = max(1.0, round(base_fs * 0.08, 1))
+    base_shadow = max(0.8, round(base_fs * 0.04, 1))
+    max_allowed_w = play_x * 0.90
+
+    header = [
+        "[Script Info]",
+        "ScriptType: v4.00+",
+        f"PlayResX: {play_x}",
+        f"PlayResY: {play_y}",
+        "WrapStyle: 2",
+        "ScaledBorderAndShadow: yes",
+        "YCbCr Matrix: TV.709",
+        "",
+        "[V4+ Styles]",
+        "Format: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, "
+        "OutlineColour, BackColour, Bold, Italic, Underline, StrikeOut, "
+        "ScaleX, ScaleY, Spacing, Angle, BorderStyle, Outline, Shadow, "
+        "Alignment, MarginL, MarginR, MarginV, Encoding",
+        f"Style: ClassicWhite,Arial,{base_fs},&H00FFFFFF,&H00FFFFFF,"
+        f"&H00000000,&H64000000,0,0,0,0,100,100,0,0,1,{base_outline:.1f},{base_shadow:.1f},"
+        f"2,16,16,{margin_v},1",
+        "",
+        "[Events]",
+        "Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text",
+    ]
+
+    events: list[str] = []
+    for entry in entries:
+        raw_lines = [ln.strip() for ln in entry.text.splitlines() if ln.strip()]
+        if not raw_lines:
+            continue
+
+        clean_lines = [_escape_ass_text(ln) for ln in raw_lines]
+        cue_fs = base_fs
+        widest = max(_estimate_line_width(ln, cue_fs) for ln in clean_lines)
+
+        # Réduit légèrement le bloc si une ligne risque de dépasser 90 % de la largeur
+        if widest > max_allowed_w:
+            cue_fs = max(14, int(cue_fs * (max_allowed_w / widest)))
+
+        outline = max(1.0, round(cue_fs * 0.08, 1))
+        shadow = max(0.8, round(cue_fs * 0.04, 1))
+        joined = r"\N".join(clean_lines)
+        start_s = format_ass_time(entry.start)
+        end_s = format_ass_time(entry.end)
+
+        events.append(
+            f"Dialogue: 0,{start_s},{end_s},ClassicWhite,,0,0,0,,"
+            f"{{\\fs{cue_fs}\\bord{outline:.1f}\\shad{shadow:.1f}}}{joined}"
+        )
+
+    out_path.write_text(
+        "\n".join(header + events) + "\n", encoding="utf-8", newline="\n"
+    )
+
+
+def _even_dim(val: float) -> int:
+    return max(2, int(round(val / 2.0 + 1e-6)) * 2)
+
+
 def get_video_dimensions(
     video_path: Path, ffmpeg: str | None = None
 ) -> tuple[int, int]:
-    """Détecte largeur x hauteur réelles (en tenant compte de la rotation vidéo)."""
-    try:
-        import av
-
-        with av.open(str(video_path)) as container:
-            v_stream = next((s for s in container.streams if s.type == "video"), None)
-            if v_stream is not None:
-                w = int(v_stream.codec_context.width or v_stream.width or 0)
-                h = int(v_stream.codec_context.height or v_stream.height or 0)
-                rot = 0
-                if getattr(v_stream, "metadata", None):
-                    try:
-                        rot = int(round(float(v_stream.metadata.get("rotate", 0))))
-                    except ValueError:
-                        rot = 0
-                if rot == 0 and getattr(v_stream, "side_data", None):
-                    sd = v_stream.side_data
-                    items = sd.values() if isinstance(sd, dict) else sd
-                    for item in items:
-                        angle = getattr(item, "rotation", None)
-                        if angle is not None:
-                            rot = int(round(float(angle)))
-                            break
-                if w > 0 and h > 0:
-                    return (h, w) if abs(rot) % 180 == 90 else (w, h)
-    except Exception:
-        pass
-
+    """Détecte largeur x hauteur affichées en pixels carrés (Display Matrix et SAR inclus)."""
     if ffmpeg:
         try:
             kwargs: dict = {
@@ -615,14 +729,68 @@ def get_video_dimensions(
             }
             if sys.platform == "win32":
                 kwargs["creationflags"] = subprocess.CREATE_NO_WINDOW
-            proc = subprocess.run([ffmpeg, "-i", str(video_path)], **kwargs)
-            match = re.search(
-                r"Video:.*?,\s(\d{2,5})x(\d{2,5})(?=[\s,\[])", proc.stderr or ""
+            proc = subprocess.run(
+                [ffmpeg, "-hide_banner", "-i", str(video_path)], **kwargs
             )
-            if match:
-                return int(match.group(1)), int(match.group(2))
+            stderr = proc.stderr or ""
+            blocks = re.findall(
+                r"Stream #\d+:\d+[^\n]*Video:.*?(?=\n\s*Stream #|\n\s*At least one|\Z)",
+                stderr,
+                re.S,
+            )
+            v_block = next(
+                (
+                    b
+                    for b in blocks
+                    if "(attached pic)" not in b.splitlines()[0].lower()
+                ),
+                stderr,
+            )
+            size_match = re.search(r",\s*(\d{2,5})x(\d{2,5})(?=[\s,\[])", v_block)
+            if size_match:
+                w, h = float(size_match.group(1)), float(size_match.group(2))
+                sar_match = re.search(r"SAR\s+(\d+):(\d+)", v_block)
+                if sar_match:
+                    sar_n, sar_d = int(sar_match.group(1)), int(sar_match.group(2))
+                    if sar_n > 0 and sar_d > 0 and sar_n != sar_d:
+                        if sar_n > sar_d:
+                            w = w * sar_n / sar_d
+                        else:
+                            h = h * sar_d / sar_n
+
+                rot = 0.0
+                dm_match = re.search(
+                    r"display\s*matrix:\s*rotation of\s*([+-]?\d+(?:\.\d+)?)\s*degrees",
+                    v_block,
+                    re.IGNORECASE,
+                )
+                if dm_match:
+                    rot = float(dm_match.group(1))
+                else:
+                    rot_match = re.search(
+                        r"\brotate\s*:\s*([+-]?\d+(?:\.\d+)?)", v_block
+                    )
+                    if rot_match:
+                        rot = float(rot_match.group(1))
+
+                if abs(int(round(rot))) % 180 == 90:
+                    w, h = h, w
+                return _even_dim(w), _even_dim(h)
         except Exception:
             pass
+
+    try:
+        import av
+
+        with av.open(str(video_path)) as container:
+            v_stream = next((s for s in container.streams if s.type == "video"), None)
+            if v_stream is not None:
+                w = int(v_stream.codec_context.width or v_stream.width or 0)
+                h = int(v_stream.codec_context.height or v_stream.height or 0)
+                if w > 0 and h > 0:
+                    return _even_dim(w), _even_dim(h)
+    except Exception:
+        pass
 
     return 1920, 1080
 
@@ -722,6 +890,8 @@ def burn_hardsub_mp4(
     with tempfile.TemporaryDirectory() as tmp:
         tmp_dir = Path(tmp)
 
+        video_w, video_h = get_video_dimensions(video_path, ffmpeg)
+
         if subtitle_style == STYLE_LABYRINTHE:
             font_path = find_font(LABYRINTHE_FONT_FILE)
             if font_path is None:
@@ -735,7 +905,6 @@ def burn_hardsub_mp4(
             tmp_font = fonts_dir / LABYRINTHE_FONT_FILE
             shutil.copyfile(font_path, tmp_font)
 
-            video_w, video_h = get_video_dimensions(video_path, ffmpeg)
             tmp_ass = tmp_dir / "translated.ass"
             write_labyrinthe_ass(
                 entries=entries,
@@ -745,15 +914,19 @@ def burn_hardsub_mp4(
                 font_path=tmp_font,
                 font_size_ref=18,
             )
-            vf_filter = "ass=translated.ass:fontsdir=fonts"
-        else:
-            tmp_srt = tmp_dir / "translated.srt"
-            shutil.copyfile(srt_path, tmp_srt)
-            style = (
-                "FontSize=18,PrimaryColour=&H00FFFFFF,OutlineColour=&H00000000,"
-                "BorderStyle=1,Outline=2,Shadow=1,MarginV=20"
+            vf_filter = (
+                f"scale={video_w}:{video_h},setsar=1,ass=translated.ass:fontsdir=fonts"
             )
-            vf_filter = f"subtitles=translated.srt:force_style='{style}'"
+        else:
+            tmp_ass = tmp_dir / "translated.ass"
+            write_classic_ass(
+                entries=entries,
+                out_path=tmp_ass,
+                video_w=video_w,
+                video_h=video_h,
+                font_size_ref=18,
+            )
+            vf_filter = f"scale={video_w}:{video_h},setsar=1,ass=translated.ass"
 
         cmd = [
             ffmpeg,
