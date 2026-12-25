@@ -1,3 +1,5 @@
+from __future__ import annotations
+
 import os
 import sys
 from pathlib import Path
@@ -15,8 +17,6 @@ if sys.platform == "win32" and getattr(sys, "frozen", False):
             pass
     if _dll_dirs:
         os.environ["PATH"] = os.pathsep.join(_dll_dirs + [os.environ.get("PATH", "")])
-
-from __future__ import annotations
 
 
 import datetime
