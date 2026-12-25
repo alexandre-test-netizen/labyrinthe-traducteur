@@ -1,0 +1,80 @@
+name: Build Windows EXE
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [ main ]
+
+jobs:
+  build:
+    runs-on: windows-latest
+
+    steps:
+      - name: Recuperation du code
+        uses: actions/checkout@v7
+
+      - name: Verification de la police Trocchi
+        shell: pwsh
+        run: |
+          if (-not (Test-Path "fonts\Trocchi-Regular.ttf")) {
+            throw "fonts\Trocchi-Regular.ttf est manquant dans le depot."
+          }
+
+      - name: Installation de Python 3.11 (64 bits)
+        uses: actions/setup-python@v7
+        with:
+          python-version: "3.11"
+          architecture: "x64"
+
+      - name: Installation des dependances
+        run: |
+          python -m pip install --upgrade pip
+          pip install -r requirements.txt pyinstaller
+
+      - name: Verification rapide des imports
+        run: python -c "import faster_whisper, argostranslate, customtkinter, PIL.ImageFont, av, sentencepiece; print('Imports OK')"
+
+      - name: Installation et verification de FFmpeg (avec libass)
+        shell: pwsh
+        run: |
+          choco install ffmpeg -y --no-progress
+          $candidates = Get-ChildItem -Path "$env:ChocolateyInstall\lib\ffmpeg*" -Filter "ffmpeg.exe" -Recurse -ErrorAction SilentlyContinue |
+            Sort-Object Length -Descending
+          if (-not $candidates) {
+            throw "Impossible de localiser ffmpeg.exe dans Chocolatey."
+          }
+          $realFfmpeg = $candidates[0]
+          Write-Host "FFmpeg retenu : $($realFfmpeg.FullName) ($([math]::Round($realFfmpeg.Length / 1MB, 1)) Mo)"
+          if ($realFfmpeg.Length -lt 20MB) {
+            throw "Le fichier ffmpeg.exe trouve semble trop petit (shim probable)."
+          }
+          $filters = & $realFfmpeg.FullName -hide_banner -filters
+          if (-not ($filters | Select-String -Pattern "\bass\b")) {
+            throw "Ce build FFmpeg ne contient pas le filtre 'ass' (libass)."
+          }
+          Copy-Item -Path $realFfmpeg.FullName -Destination "ffmpeg.exe" -Force
+
+      - name: Compilation avec PyInstaller
+        run: pyinstaller --noconfirm --clean --onedir --windowed --name "LabyrintheTraducteur" --add-data "fonts;fonts" --collect-all customtkinter --collect-all argostranslate --collect-data faster_whisper --collect-binaries ctranslate2 --collect-binaries onnxruntime --collect-binaries av --collect-all certifi --hidden-import sentencepiece --hidden-import PIL.ImageFont app.py
+
+      - name: Integration de ffmpeg.exe et controle final
+        shell: pwsh
+        run: |
+          Copy-Item -Path "ffmpeg.exe" -Destination "dist\LabyrintheTraducteur\ffmpeg.exe" -Force
+          if (-not (Test-Path "dist\LabyrintheTraducteur\LabyrintheTraducteur.exe")) {
+            throw "LabyrintheTraducteur.exe manquant."
+          }
+          if (-not (Test-Path "dist\LabyrintheTraducteur\ffmpeg.exe")) {
+            throw "ffmpeg.exe manquant."
+          }
+          $fontOk = (Test-Path "dist\LabyrintheTraducteur\_internal\fonts\Trocchi-Regular.ttf") -or
+                    (Test-Path "dist\LabyrintheTraducteur\fonts\Trocchi-Regular.ttf")
+          if (-not $fontOk) {
+            throw "Trocchi-Regular.ttf manquant dans le dossier compile."
+          }
+
+      - name: Empaquetage du dossier Windows
+        uses: actions/upload-artifact@v7
+        with:
+          name: LabyrintheTraducteur-Windows
+          path: dist/LabyrintheTraducteur
