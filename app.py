@@ -1,5 +1,4 @@
 from __future__ import annotations
-
 import os
 import sys
 from pathlib import Path
@@ -50,6 +49,16 @@ from subtitle_engine import (
     find_font,
     process_video,
 )
+
+if sys.platform == "win32":
+    try:
+        import ctypes
+
+        ctypes.windll.shell32.SetCurrentProcessExplicitAppUserModelID(
+            "DuLabyrinthe.Traducteur"  # Mets "DuLabyrinthe.Telechargeur" dans le Téléchargeur
+        )
+    except Exception:
+        pass
 
 APP_TITLE = "Du Labyrinthe aux Hypothèses - Traducteur"
 VIDEO_EXTENSIONS = {".mp4", ".mkv", ".avi", ".mov", ".webm", ".wmv", ".m4v", ".flv"}
@@ -104,6 +113,18 @@ def _install_global_error_hooks() -> None:
     sys.excepthook = _sys_hook
     threading.excepthook = _thread_hook
 
+def _find_icon_file(filename: str = "icon.ico") -> Path | None:
+    candidates: list[Path] = []
+    meipass = getattr(sys, "_MEIPASS", None)
+    if meipass:
+        candidates.append(Path(meipass) / filename)
+    if getattr(sys, "frozen", False):
+        candidates.append(Path(sys.executable).resolve().parent / filename)
+    candidates.append(Path(__file__).resolve().parent / filename)
+    for cand in candidates:
+        if cand.is_file():
+            return cand
+    return None
 
 if _DND_IMPORTED and TkinterDnD is not None:
 
@@ -119,7 +140,10 @@ else:
 class SubtitleTranslatorApp(_AppBase):
     def __init__(self) -> None:
         super().__init__()
-
+        self._apply_window_icon()
+        if sys.platform == "win32":
+            # CustomTkinter réapplique parfois son icône par défaut ~200 ms après le démarrage
+            self.after(250, self._apply_window_icon)
         self._dnd_enabled = False
         if _DND_IMPORTED and TkinterDnD is not None:
             try:
@@ -150,6 +174,25 @@ class SubtitleTranslatorApp(_AppBase):
             candidate = Path(sys.argv[1])
             if candidate.is_file():
                 self.after(150, lambda p=candidate: self._preload_video(p))
+
+    def _apply_window_icon(self) -> None:
+        if sys.platform == "win32":
+            ico = _find_icon_file("icon.ico")
+            if ico is not None:
+                try:
+                    self.iconbitmap(str(ico))
+                except Exception:
+                    pass
+        else:
+            png = _find_icon_file("icon.png")
+            if png is not None:
+                try:
+                    import tkinter as tk
+
+                    self._icon_photo = tk.PhotoImage(file=str(png))
+                    self.iconphoto(True, self._icon_photo)
+                except Exception:
+                    pass
 
     def report_callback_exception(self, exc, val, tb) -> None:
         details = "".join(traceback.format_exception(exc, val, tb))
@@ -344,7 +387,7 @@ class SubtitleTranslatorApp(_AppBase):
         except Exception:
             log_error("Enregistrement zone glisser-déposer", traceback.format_exc())
             self._dnd_enabled = False
-
+    
     def _reset_drop_zone_style(self) -> None:
         self.file_row.configure(
             border_color=self._default_drop_border,
