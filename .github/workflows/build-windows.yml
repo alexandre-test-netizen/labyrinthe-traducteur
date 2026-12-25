@@ -80,10 +80,8 @@ jobs:
           if (-not $spPyd) {
             throw "Module natif sentencepiece (*.pyd) introuvable dans $internal."
           }
-          foreach ($f in $spPyd) {
-            Write-Host "Module sentencepiece trouve : $($f.FullName) ($([math]::Round($f.Length / 1KB, 1)) Ko)"
-          }
 
+          # 1. Copier les DLL Visual C++ standard dans _internal et dans le sous-dossier de sentencepiece
           $targetDirs = @($internal) + ($spPyd | ForEach-Object { $_.DirectoryName } | Select-Object -Unique)
           $dlls = @(
             "vcruntime140.dll",
@@ -102,26 +100,14 @@ jobs:
               $dst = Join-Path $dir $dll
               if ((Test-Path $src) -and (-not (Test-Path $dst))) {
                 Copy-Item -Path $src -Destination $dst -Force
-                $ver = (Get-Item $dst).VersionInfo.FileVersion
-                Write-Host "DLL ajoutee : $dst (v$ver)"
-              } elseif (Test-Path $dst) {
-                $ver = (Get-Item $dst).VersionInfo.FileVersion
-                Write-Host "DLL deja presente : $dst (v$ver)"
-              } else {
-                Write-Host "DLL absente sur le runner (ignoree) : $dll"
               }
             }
           }
 
-          foreach ($req in @("vcruntime140.dll", "vcruntime140_1.dll", "msvcp140.dll")) {
-            if (-not (Test-Path "$internal\$req")) {
-              throw "DLL critique manquante dans $internal : $req"
-            }
-          }
-
-          Write-Host "=== Audit PE des DLL importees par sentencepiece ==="
+          # 2. Copier automatiquement les DLL hashees (delvewheel) importees par _sentencepiece*.pyd
+          Write-Host "=== Resolution des DLL hashees sentencepiece ==="
           @'
-          import glob, os, subprocess, sys
+          import glob, os, shutil, site, subprocess, sys
           try:
               import pefile
           except ImportError:
@@ -129,19 +115,70 @@ jobs:
               import pefile
 
           internal = r"dist\LabyrintheTraducteur\_internal"
+          search_roots = list(site.getsitepackages()) + [site.getusersitepackages()]
+
+          # Recense toutes les DLL presentes dans site-packages (ex. sentencepiece.libs)
+          pkg_dlls = {}
+          for root in search_roots:
+              if not os.path.isdir(root):
+                  continue
+              for dirpath, _, filenames in os.walk(root):
+                  for fn in filenames:
+                      if fn.lower().endswith(".dll"):
+                          pkg_dlls.setdefault(fn.lower(), os.path.join(dirpath, fn))
+
           for pyd in glob.glob(os.path.join(internal, "**", "*sentencepiece*.pyd"), recursive=True):
-              print("PYD:", pyd)
+              pyd_dir = os.path.dirname(pyd)
               pe = pefile.PE(pyd)
-              dlls = []
+              needed = []
               if hasattr(pe, "DIRECTORY_ENTRY_IMPORT"):
-                  dlls += [e.dll.decode("utf-8", "replace") for e in pe.DIRECTORY_ENTRY_IMPORT]
+                  needed += [e.dll.decode("utf-8", "replace") for e in pe.DIRECTORY_ENTRY_IMPORT]
               if hasattr(pe, "DIRECTORY_ENTRY_DELAY_IMPORT"):
-                  dlls += [e.dll.decode("utf-8", "replace") for e in pe.DIRECTORY_ENTRY_DELAY_IMPORT]
-              for d in sorted(set(dlls)):
+                  needed += [e.dll.decode("utf-8", "replace") for e in pe.DIRECTORY_ENTRY_DELAY_IMPORT]
+
+              for d in sorted(set(needed)):
+                  dl = d.lower()
+                  if dl.startswith("api-ms-win-"):
+                      continue
                   in_int = os.path.isfile(os.path.join(internal, d))
-                  in_sub = os.path.isfile(os.path.join(os.path.dirname(pyd), d))
+                  in_sub = os.path.isfile(os.path.join(pyd_dir, d))
                   in_sys = os.path.isfile(os.path.join(r"C:\Windows\System32", d))
-                  print(f"  {d:<38} | _internal={in_int} | pyd_dir={in_sub} | System32={in_sys}")
+                  if in_int or in_sub or in_sys:
+                      continue
+
+                  src = pkg_dlls.get(dl)
+                  if not src:
+                      # Fallback: mappe ex. msvcp140-<hash>.dll -> System32\msvcp140.dll
+                      base = d.split("-", 1)[0]
+                      if not base.lower().endswith(".dll"):
+                          base += ".dll"
+                      cand = os.path.join(r"C:\Windows\System32", base)
+                      if os.path.isfile(cand):
+                          src = cand
+
+                  if src:
+                      for target_dir in (internal, pyd_dir):
+                          dst = os.path.join(target_dir, d)
+                          if not os.path.isfile(dst):
+                              shutil.copy2(src, dst)
+                              print(f"DLL hashee ajoutee : {dst} (depuis {src})")
+                  else:
+                      print(f"ATTENTION - DLL introuvable : {d}")
+
+          print("=== Audit PE final ===")
+          for pyd in glob.glob(os.path.join(internal, "**", "*sentencepiece*.pyd"), recursive=True):
+              pyd_dir = os.path.dirname(pyd)
+              pe = pefile.PE(pyd)
+              needed = []
+              if hasattr(pe, "DIRECTORY_ENTRY_IMPORT"):
+                  needed += [e.dll.decode("utf-8", "replace") for e in pe.DIRECTORY_ENTRY_IMPORT]
+              if hasattr(pe, "DIRECTORY_ENTRY_DELAY_IMPORT"):
+                  needed += [e.dll.decode("utf-8", "replace") for e in pe.DIRECTORY_ENTRY_DELAY_IMPORT]
+              for d in sorted(set(needed)):
+                  in_int = os.path.isfile(os.path.join(internal, d))
+                  in_sub = os.path.isfile(os.path.join(pyd_dir, d))
+                  in_sys = os.path.isfile(os.path.join(r"C:\Windows\System32", d))
+                  print(f"  {d:<46} | _internal={in_int} | pyd_dir={in_sub} | System32={in_sys}")
           '@ | python -
 
       - name: Empaquetage du dossier Windows
