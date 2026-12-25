@@ -116,6 +116,9 @@ LABYRINTHE_FONT_NAME = "Trocchi"
 LABYRINTHE_BG_HEX = "F6EBD5"  # Fond beige crème / parchemin clair
 LABYRINTHE_FG_HEX = "4E3524"  # Texte marron foncé / sépia
 
+# Ratio de taille pour les sous-titres italiens en haut (plus discrets que Labyrinthe)
+BILINGUAL_IT_SIZE_RATIO = 0.80
+
 ABBREVIATIONS = {
     "mr.",
     "mrs.",
@@ -163,8 +166,9 @@ class ProcessResult:
     target_lang: str
     sentence_count: int
     cue_count: int
-    srt_path: Path
+    srt_path: Path | None
     final_path: Path
+    bilingual: bool = False
 
 
 def _check_cancel(cancel_event: threading.Event | None) -> None:
@@ -351,6 +355,37 @@ def ensure_argos_translation(src: str, tgt: str, status_cb: Callable[[str], None
     return translation
 
 
+def _translate_sentences(
+    sentences: list[Sentence],
+    src_code: str,
+    tgt_code: str,
+    progress_cb: ProgressCallback,
+    cancel_event: threading.Event | None,
+    p_start: float,
+    p_end: float,
+    label_prefix: str,
+) -> list[Sentence]:
+    if src_code == tgt_code:
+        progress_cb(p_end, f"{label_prefix} : même langue détectée, texte conservé…")
+        return [Sentence(s.start, s.end, s.text) for s in sentences]
+
+    translator = ensure_argos_translation(
+        src_code, tgt_code, lambda msg: progress_cb(p_start, msg)
+    )
+    total = len(sentences)
+    translated: list[Sentence] = []
+    for idx, sent in enumerate(sentences, start=1):
+        _check_cancel(cancel_event)
+        translated_text = translator.translate(sent.text).strip()
+        translated.append(Sentence(sent.start, sent.end, translated_text or sent.text))
+        ratio = idx / max(1, total)
+        progress_cb(
+            p_start + ratio * (p_end - p_start),
+            f"{label_prefix} : {idx} / {total}…",
+        )
+    return translated
+
+
 def _find_split_index(text: str) -> int | None:
     length = len(text)
     mid = length / 2
@@ -518,24 +553,16 @@ def _build_stepped_box_path(rects: list[tuple[int, int, int, int]]) -> str:
     return f"m {x0} {y0} l {rest}"
 
 
-def write_labyrinthe_ass(
+def _build_labyrinthe_events(
     entries: list[Sentence],
-    out_path: Path,
-    video_w: int,
-    video_h: int,
+    play_x: int,
+    play_y: int,
+    base_fs: int,
+    margin_v: int,
     font_path: Path,
-    font_size_ref: int = 18,
-) -> None:
-    """Génère un fichier .ass avec encadré beige en escalier rendu directement par libass."""
-    play_x = max(320, int(video_w))
-    play_y = max(240, int(video_h))
-
-    # Évite une taille 18 démesurée sur les vidéos verticales (ex. 9:16)
-    ref_h = min(play_y, int(round(play_x * 0.90)))
-    base_fs = max(16, int(round(ref_h * (font_size_ref / 288.0))))
-    margin_v = max(16, int(round(play_y * (20.0 / 288.0))))
-
-    # Estimation prudente avec marge de sécurité pour empêcher tout débordement latéral
+    bg_bgr: str,
+    fg_bgr: str,
+) -> list[str]:
     probe_font = ImageFont.truetype(str(font_path), 1000)
     ascent, descent = probe_font.getmetrics()
     pil_scale = 1000.0 / max(1, ascent + descent)
@@ -547,37 +574,10 @@ def write_labyrinthe_ass(
             font_cache[ass_fs] = ImageFont.truetype(str(font_path), pil_size)
         return font_cache[ass_fs]
 
-    bg_bgr = _hex_to_ass_bgr(LABYRINTHE_BG_HEX)
-    fg_bgr = _hex_to_ass_bgr(LABYRINTHE_FG_HEX)
     cx_i = int(round(play_x / 2.0))
     max_allowed_w = play_x * 0.88
-    base_pad_y = max(4, int(round(base_fs * 0.17)))
-
-    header = [
-        "[Script Info]",
-        "ScriptType: v4.00+",
-        f"PlayResX: {play_x}",
-        f"PlayResY: {play_y}",
-        "WrapStyle: 2",
-        "ScaledBorderAndShadow: yes",
-        "YCbCr Matrix: TV.709",
-        "",
-        "[V4+ Styles]",
-        "Format: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, "
-        "OutlineColour, BackColour, Bold, Italic, Underline, StrikeOut, "
-        "ScaleX, ScaleY, Spacing, Angle, BorderStyle, Outline, Shadow, "
-        "Alignment, MarginL, MarginR, MarginV, Encoding",
-        # BorderStyle=3 : libass ajuste automatiquement la boîte beige au texte réel
-        f"Style: LabBox,{LABYRINTHE_FONT_NAME},{base_fs},&H00{bg_bgr},&H00{bg_bgr},"
-        f"&H00{bg_bgr},&H00{bg_bgr},0,0,0,0,100,100,0,0,3,{base_pad_y},0,5,0,0,0,1",
-        f"Style: LabText,{LABYRINTHE_FONT_NAME},{base_fs},&H00{fg_bgr},&H00{fg_bgr},"
-        "&H00000000,&H00000000,0,0,0,0,100,100,0,0,1,0,0,5,0,0,0,1",
-        "",
-        "[Events]",
-        "Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text",
-    ]
-
     events: list[str] = []
+
     for entry in entries:
         raw_lines = [ln.strip() for ln in entry.text.splitlines() if ln.strip()]
         if not raw_lines:
@@ -620,6 +620,64 @@ def write_labyrinthe_ass(
                 f"\\1c&H{fg_bgr}&}}{ln}"
             )
 
+    return events
+
+
+def write_labyrinthe_ass(
+    entries: list[Sentence],
+    out_path: Path,
+    video_w: int,
+    video_h: int,
+    font_path: Path,
+    font_size_ref: int = 18,
+) -> None:
+    """Génère un fichier .ass avec encadré beige en escalier rendu directement par libass."""
+    play_x = max(320, int(video_w))
+    play_y = max(240, int(video_h))
+
+    # Évite une taille 18 démesurée sur les vidéos verticales (ex. 9:16)
+    ref_h = min(play_y, int(round(play_x * 0.90)))
+    base_fs = max(16, int(round(ref_h * (font_size_ref / 288.0))))
+    margin_v = max(16, int(round(play_y * (20.0 / 288.0))))
+    base_pad_y = max(4, int(round(base_fs * 0.17)))
+
+    bg_bgr = _hex_to_ass_bgr(LABYRINTHE_BG_HEX)
+    fg_bgr = _hex_to_ass_bgr(LABYRINTHE_FG_HEX)
+
+    header = [
+        "[Script Info]",
+        "ScriptType: v4.00+",
+        f"PlayResX: {play_x}",
+        f"PlayResY: {play_y}",
+        "WrapStyle: 2",
+        "ScaledBorderAndShadow: yes",
+        "YCbCr Matrix: TV.709",
+        "",
+        "[V4+ Styles]",
+        "Format: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, "
+        "OutlineColour, BackColour, Bold, Italic, Underline, StrikeOut, "
+        "ScaleX, ScaleY, Spacing, Angle, BorderStyle, Outline, Shadow, "
+        "Alignment, MarginL, MarginR, MarginV, Encoding",
+        # BorderStyle=3 : libass ajuste automatiquement la boîte beige au texte réel
+        f"Style: LabBox,{LABYRINTHE_FONT_NAME},{base_fs},&H00{bg_bgr},&H00{bg_bgr},"
+        f"&H00{bg_bgr},&H00{bg_bgr},0,0,0,0,100,100,0,0,3,{base_pad_y},0,5,0,0,0,1",
+        f"Style: LabText,{LABYRINTHE_FONT_NAME},{base_fs},&H00{fg_bgr},&H00{fg_bgr},"
+        "&H00000000,&H00000000,0,0,0,0,100,100,0,0,1,0,0,5,0,0,0,1",
+        "",
+        "[Events]",
+        "Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text",
+    ]
+
+    events = _build_labyrinthe_events(
+        entries=entries,
+        play_x=play_x,
+        play_y=play_y,
+        base_fs=base_fs,
+        margin_v=margin_v,
+        font_path=font_path,
+        bg_bgr=bg_bgr,
+        fg_bgr=fg_bgr,
+    )
     out_path.write_text(
         "\n".join(header + events) + "\n", encoding="utf-8", newline="\n"
     )
@@ -640,6 +698,44 @@ def _estimate_line_width(text: str, ass_fs: int) -> float:
     return units * 0.60 * (ass_fs * 0.88)
 
 
+def _build_classic_events(
+    entries: list[Sentence],
+    style_name: str,
+    play_x: int,
+    base_fs: int,
+    layer: int = 0,
+    align_tag: str = "",
+) -> list[str]:
+    max_allowed_w = play_x * 0.90
+    events: list[str] = []
+
+    for entry in entries:
+        raw_lines = [ln.strip() for ln in entry.text.splitlines() if ln.strip()]
+        if not raw_lines:
+            continue
+
+        clean_lines = [_escape_ass_text(ln) for ln in raw_lines]
+        cue_fs = base_fs
+        widest = max(_estimate_line_width(ln, cue_fs) for ln in clean_lines)
+
+        # Réduit légèrement le bloc si une ligne risque de dépasser 90 % de la largeur
+        if widest > max_allowed_w:
+            cue_fs = max(12, int(cue_fs * (max_allowed_w / widest)))
+
+        outline = max(1.0, round(cue_fs * 0.08, 1))
+        shadow = max(0.8, round(cue_fs * 0.04, 1))
+        joined = r"\N".join(clean_lines)
+        start_s = format_ass_time(entry.start)
+        end_s = format_ass_time(entry.end)
+
+        events.append(
+            f"Dialogue: {layer},{start_s},{end_s},{style_name},,0,0,0,,"
+            f"{{{align_tag}\\fs{cue_fs}\\bord{outline:.1f}\\shad{shadow:.1f}}}{joined}"
+        )
+
+    return events
+
+
 def write_classic_ass(
     entries: list[Sentence],
     out_path: Path,
@@ -657,7 +753,6 @@ def write_classic_ass(
     margin_v = max(16, int(round(play_y * (20.0 / 288.0))))
     base_outline = max(1.0, round(base_fs * 0.08, 1))
     base_shadow = max(0.8, round(base_fs * 0.04, 1))
-    max_allowed_w = play_x * 0.90
 
     header = [
         "[Script Info]",
@@ -681,33 +776,95 @@ def write_classic_ass(
         "Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text",
     ]
 
-    events: list[str] = []
-    for entry in entries:
-        raw_lines = [ln.strip() for ln in entry.text.splitlines() if ln.strip()]
-        if not raw_lines:
-            continue
-
-        clean_lines = [_escape_ass_text(ln) for ln in raw_lines]
-        cue_fs = base_fs
-        widest = max(_estimate_line_width(ln, cue_fs) for ln in clean_lines)
-
-        # Réduit légèrement le bloc si une ligne risque de dépasser 90 % de la largeur
-        if widest > max_allowed_w:
-            cue_fs = max(14, int(cue_fs * (max_allowed_w / widest)))
-
-        outline = max(1.0, round(cue_fs * 0.08, 1))
-        shadow = max(0.8, round(cue_fs * 0.04, 1))
-        joined = r"\N".join(clean_lines)
-        start_s = format_ass_time(entry.start)
-        end_s = format_ass_time(entry.end)
-
-        events.append(
-            f"Dialogue: 0,{start_s},{end_s},ClassicWhite,,0,0,0,,"
-            f"{{\\fs{cue_fs}\\bord{outline:.1f}\\shad{shadow:.1f}}}{joined}"
-        )
-
+    events = _build_classic_events(
+        entries=entries,
+        style_name="ClassicWhite",
+        play_x=play_x,
+        base_fs=base_fs,
+        layer=0,
+        align_tag="",
+    )
     out_path.write_text(
         "\n".join(header + events) + "\n", encoding="utf-8", newline="\n"
+    )
+
+
+def write_bilingual_fr_it_ass(
+    fr_entries: list[Sentence],
+    it_entries: list[Sentence],
+    out_path: Path,
+    video_w: int,
+    video_h: int,
+    font_path: Path,
+    font_size_ref: int = 18,
+    it_size_ratio: float = BILINGUAL_IT_SIZE_RATIO,
+) -> None:
+    """Génère un .ass bilingue : FR Labyrinthe en bas + IT Classique blanc discret en haut."""
+    play_x = max(320, int(video_w))
+    play_y = max(240, int(video_h))
+
+    fr_ref_h = min(play_y, int(round(play_x * 0.90)))
+    fr_base_fs = max(16, int(round(fr_ref_h * (font_size_ref / 288.0))))
+    margin_v = max(16, int(round(play_y * (20.0 / 288.0))))
+    base_pad_y = max(4, int(round(fr_base_fs * 0.17)))
+
+    # Taille italienne volontairement un peu plus discrète que le Labyrinthe en bas
+    it_base_fs = max(14, int(round(fr_base_fs * it_size_ratio)))
+    it_outline = max(1.0, round(it_base_fs * 0.08, 1))
+    it_shadow = max(0.8, round(it_base_fs * 0.04, 1))
+
+    bg_bgr = _hex_to_ass_bgr(LABYRINTHE_BG_HEX)
+    fg_bgr = _hex_to_ass_bgr(LABYRINTHE_FG_HEX)
+
+    header = [
+        "[Script Info]",
+        "ScriptType: v4.00+",
+        f"PlayResX: {play_x}",
+        f"PlayResY: {play_y}",
+        "WrapStyle: 2",
+        "ScaledBorderAndShadow: yes",
+        "YCbCr Matrix: TV.709",
+        "",
+        "[V4+ Styles]",
+        "Format: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, "
+        "OutlineColour, BackColour, Bold, Italic, Underline, StrikeOut, "
+        "ScaleX, ScaleY, Spacing, Angle, BorderStyle, Outline, Shadow, "
+        "Alignment, MarginL, MarginR, MarginV, Encoding",
+        f"Style: LabBox,{LABYRINTHE_FONT_NAME},{fr_base_fs},&H00{bg_bgr},&H00{bg_bgr},"
+        f"&H00{bg_bgr},&H00{bg_bgr},0,0,0,0,100,100,0,0,3,{base_pad_y},0,5,0,0,0,1",
+        f"Style: LabText,{LABYRINTHE_FONT_NAME},{fr_base_fs},&H00{fg_bgr},&H00{fg_bgr},"
+        "&H00000000,&H00000000,0,0,0,0,100,100,0,0,1,0,0,5,0,0,0,1",
+        f"Style: ClassicTopIT,Arial,{it_base_fs},&H00FFFFFF,&H00FFFFFF,"
+        f"&H00000000,&H64000000,0,0,0,0,100,100,0,0,1,{it_outline:.1f},{it_shadow:.1f},"
+        f"8,16,16,{margin_v},1",
+        "",
+        "[Events]",
+        "Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text",
+    ]
+
+    fr_events = _build_labyrinthe_events(
+        entries=fr_entries,
+        play_x=play_x,
+        play_y=play_y,
+        base_fs=fr_base_fs,
+        margin_v=margin_v,
+        font_path=font_path,
+        bg_bgr=bg_bgr,
+        fg_bgr=fg_bgr,
+    )
+    it_events = _build_classic_events(
+        entries=it_entries,
+        style_name="ClassicTopIT",
+        play_x=play_x,
+        base_fs=it_base_fs,
+        layer=2,
+        align_tag=r"\an8",
+    )
+
+    out_path.write_text(
+        "\n".join(header + fr_events + it_events) + "\n",
+        encoding="utf-8",
+        newline="\n",
     )
 
 
@@ -956,6 +1113,74 @@ def burn_hardsub_mp4(
             raise
 
 
+def burn_bilingual_fr_it_mp4(
+    ffmpeg: str,
+    video_path: Path,
+    fr_entries: list[Sentence],
+    it_entries: list[Sentence],
+    out_mp4: Path,
+    cancel_event: threading.Event | None = None,
+) -> None:
+    """Incruste FR (Labyrinthe, bas) et IT (Classique blanc discret, haut) en une passe FFmpeg."""
+    with tempfile.TemporaryDirectory() as tmp:
+        tmp_dir = Path(tmp)
+        video_w, video_h = get_video_dimensions(video_path, ffmpeg)
+
+        font_path = find_font(LABYRINTHE_FONT_FILE)
+        if font_path is None:
+            raise FileNotFoundError(
+                f"Police introuvable : fonts/{LABYRINTHE_FONT_FILE}\n"
+                "Placez ce fichier dans le dossier fonts/ à côté du logiciel."
+            )
+
+        fonts_dir = tmp_dir / "fonts"
+        fonts_dir.mkdir(exist_ok=True)
+        tmp_font = fonts_dir / LABYRINTHE_FONT_FILE
+        shutil.copyfile(font_path, tmp_font)
+
+        tmp_ass = tmp_dir / "bilingual.ass"
+        write_bilingual_fr_it_ass(
+            fr_entries=fr_entries,
+            it_entries=it_entries,
+            out_path=tmp_ass,
+            video_w=video_w,
+            video_h=video_h,
+            font_path=tmp_font,
+            font_size_ref=18,
+            it_size_ratio=BILINGUAL_IT_SIZE_RATIO,
+        )
+
+        vf_filter = (
+            f"scale={video_w}:{video_h},setsar=1,ass=bilingual.ass:fontsdir=fonts"
+        )
+        cmd = [
+            ffmpeg,
+            "-y",
+            "-i",
+            str(video_path.resolve()),
+            "-vf",
+            vf_filter,
+            "-c:v",
+            "libx264",
+            "-preset",
+            "fast",
+            "-crf",
+            "20",
+            "-c:a",
+            "aac",
+            "-b:a",
+            "192k",
+            "-movflags",
+            "+faststart",
+            str(out_mp4.resolve()),
+        ]
+        try:
+            _run_ffmpeg(cmd, cwd=str(tmp_dir), cancel_event=cancel_event)
+        except CancelledError:
+            out_mp4.unlink(missing_ok=True)
+            raise
+
+
 def process_video(
     video_path: Path,
     source_label: str,
@@ -965,11 +1190,16 @@ def process_video(
     subtitle_style: str,
     progress_cb: ProgressCallback,
     cancel_event: threading.Event | None = None,
+    bilingual_fr_it: bool = False,
 ) -> ProcessResult:
-    """Pipeline complet : transcription -> phrases -> traduction -> .srt / MKV / MP4."""
+    """Pipeline complet : transcription -> phrases -> traduction(s) -> .srt / MKV / MP4."""
     video_path = video_path.resolve()
     if not video_path.is_file():
         raise FileNotFoundError(f"Vidéo introuvable : {video_path}")
+
+    if bilingual_fr_it:
+        output_mode = "MP4 incrusté"
+        subtitle_style = STYLE_LABYRINTHE
 
     ffmpeg: str | None = None
     if output_mode in ("MKV activable", "MP4 incrusté"):
@@ -1038,8 +1268,9 @@ def process_video(
             )
         if duration > 0:
             ratio = min(1.0, float(seg.end) / duration)
+            transcribe_span = 0.42 if bilingual_fr_it else 0.47
             progress_cb(
-                0.08 + ratio * 0.47,
+                0.08 + ratio * transcribe_span,
                 f"Transcription : {int(ratio * 100)} % ({len(words)} mots)…",
             )
 
@@ -1048,29 +1279,79 @@ def process_video(
 
     _check_cancel(cancel_event)
     detected_lang = (src_code or info.language or "en").lower().split("-")[0]
+
+    # Mode FR / IT : incrustation bilingue MP4 seule (aucun fichier .srt créé)
+    if bilingual_fr_it and ffmpeg:
+        progress_cb(0.51, "Reconstruction des phrases complètes…")
+        sentences = reconstruct_sentences(words)
+
+        fr_sentences = _translate_sentences(
+            sentences=sentences,
+            src_code=detected_lang,
+            tgt_code="fr",
+            progress_cb=progress_cb,
+            cancel_event=cancel_event,
+            p_start=0.52,
+            p_end=0.71,
+            label_prefix="Traduction FR (bas)",
+        )
+        it_sentences = _translate_sentences(
+            sentences=sentences,
+            src_code=detected_lang,
+            tgt_code="it",
+            progress_cb=progress_cb,
+            cancel_event=cancel_event,
+            p_start=0.72,
+            p_end=0.91,
+            label_prefix="Traduction IT (haut)",
+        )
+
+        _check_cancel(cancel_event)
+        progress_cb(0.92, "Découpage lisible des sous-titres FR et IT…")
+        fr_entries = build_srt_entries(fr_sentences)
+        it_entries = build_srt_entries(it_sentences)
+
+        final_path = _safe_output_path(video_path, ".fr-it.sous-titres.mp4")
+        progress_cb(
+            0.94,
+            "Incrustation FR (Labyrinthe, bas) + IT (Classique blanc, haut)…",
+        )
+        burn_bilingual_fr_it_mp4(
+            ffmpeg=ffmpeg,
+            video_path=video_path,
+            fr_entries=fr_entries,
+            it_entries=it_entries,
+            out_mp4=final_path,
+            cancel_event=cancel_event,
+        )
+
+        progress_cb(
+            1.0, f"Terminé (FR / IT) ! {len(sentences)} phrases → {final_path.name}"
+        )
+        return ProcessResult(
+            source_lang=detected_lang,
+            target_lang="fr+it",
+            sentence_count=len(sentences),
+            cue_count=len(fr_entries),
+            srt_path=None,
+            final_path=final_path,
+            bilingual=True,
+        )
+
+    # Mode Normal (inchangé)
     progress_cb(0.56, "Reconstruction des phrases complètes…")
     sentences = reconstruct_sentences(words)
 
-    translated_sentences: list[Sentence] = []
-    if detected_lang == tgt_code:
-        translated_sentences = sentences
-        progress_cb(0.90, "Même langue détectée : mise en forme des phrases…")
-    else:
-        translator = ensure_argos_translation(
-            detected_lang, tgt_code, lambda msg: progress_cb(0.58, msg)
-        )
-        total = len(sentences)
-        for idx, sent in enumerate(sentences, start=1):
-            _check_cancel(cancel_event)
-            translated_text = translator.translate(sent.text).strip()
-            translated_sentences.append(
-                Sentence(sent.start, sent.end, translated_text or sent.text)
-            )
-            ratio = idx / total
-            progress_cb(
-                0.60 + ratio * 0.30,
-                f"Traduction phrase par phrase : {idx} / {total}…",
-            )
+    translated_sentences = _translate_sentences(
+        sentences=sentences,
+        src_code=detected_lang,
+        tgt_code=tgt_code,
+        progress_cb=progress_cb,
+        cancel_event=cancel_event,
+        p_start=0.60,
+        p_end=0.90,
+        label_prefix="Traduction phrase par phrase",
+    )
 
     _check_cancel(cancel_event)
     progress_cb(0.91, "Découpage lisible et écriture du fichier .srt…")
@@ -1115,4 +1396,5 @@ def process_video(
         cue_count=len(entries),
         srt_path=srt_path,
         final_path=final_path,
+        bilingual=False,
     )
