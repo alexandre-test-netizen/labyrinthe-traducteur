@@ -57,7 +57,7 @@ jobs:
       - name: Compilation avec PyInstaller
         run: pyinstaller --noconfirm --clean --onedir --windowed --name "LabyrintheTraducteur" --add-data "fonts;fonts" --collect-all customtkinter --collect-all argostranslate --collect-all sentencepiece --collect-data faster_whisper --collect-binaries ctranslate2 --collect-binaries onnxruntime --collect-binaries av --collect-all certifi --hidden-import PIL.ImageFont app.py
 
-      - name: Integration de ffmpeg.exe, verification sentencepiece et ajout des DLL Visual C++
+      - name: Integration de ffmpeg.exe, copie DLL et audit sentencepiece
         shell: pwsh
         run: |
           Copy-Item -Path "ffmpeg.exe" -Destination "dist\LabyrintheTraducteur\ffmpeg.exe" -Force
@@ -84,6 +84,7 @@ jobs:
             Write-Host "Module sentencepiece trouve : $($f.FullName) ($([math]::Round($f.Length / 1KB, 1)) Ko)"
           }
 
+          $targetDirs = @($internal) + ($spPyd | ForEach-Object { $_.DirectoryName } | Select-Object -Unique)
           $dlls = @(
             "vcruntime140.dll",
             "vcruntime140_1.dll",
@@ -95,16 +96,20 @@ jobs:
             "concrt140.dll",
             "vcomp140.dll"
           )
-          foreach ($dll in $dlls) {
-            $src = "C:\Windows\System32\$dll"
-            $dst = "$internal\$dll"
-            if ((Test-Path $src) -and (-not (Test-Path $dst))) {
-              Copy-Item -Path $src -Destination $dst -Force
-              Write-Host "DLL ajoutee : $dll"
-            } elseif (Test-Path $dst) {
-              Write-Host "DLL deja presente : $dll"
-            } else {
-              Write-Host "DLL absente sur le runner (ignoree) : $dll"
+          foreach ($dir in $targetDirs) {
+            foreach ($dll in $dlls) {
+              $src = "C:\Windows\System32\$dll"
+              $dst = Join-Path $dir $dll
+              if ((Test-Path $src) -and (-not (Test-Path $dst))) {
+                Copy-Item -Path $src -Destination $dst -Force
+                $ver = (Get-Item $dst).VersionInfo.FileVersion
+                Write-Host "DLL ajoutee : $dst (v$ver)"
+              } elseif (Test-Path $dst) {
+                $ver = (Get-Item $dst).VersionInfo.FileVersion
+                Write-Host "DLL deja presente : $dst (v$ver)"
+              } else {
+                Write-Host "DLL absente sur le runner (ignoree) : $dll"
+              }
             }
           }
 
@@ -113,6 +118,31 @@ jobs:
               throw "DLL critique manquante dans $internal : $req"
             }
           }
+
+          Write-Host "=== Audit PE des DLL importees par sentencepiece ==="
+          @'
+          import glob, os, subprocess, sys
+          try:
+              import pefile
+          except ImportError:
+              subprocess.check_call([sys.executable, "-m", "pip", "install", "-q", "pefile"])
+              import pefile
+
+          internal = r"dist\LabyrintheTraducteur\_internal"
+          for pyd in glob.glob(os.path.join(internal, "**", "*sentencepiece*.pyd"), recursive=True):
+              print("PYD:", pyd)
+              pe = pefile.PE(pyd)
+              dlls = []
+              if hasattr(pe, "DIRECTORY_ENTRY_IMPORT"):
+                  dlls += [e.dll.decode("utf-8", "replace") for e in pe.DIRECTORY_ENTRY_IMPORT]
+              if hasattr(pe, "DIRECTORY_ENTRY_DELAY_IMPORT"):
+                  dlls += [e.dll.decode("utf-8", "replace") for e in pe.DIRECTORY_ENTRY_DELAY_IMPORT]
+              for d in sorted(set(dlls)):
+                  in_int = os.path.isfile(os.path.join(internal, d))
+                  in_sub = os.path.isfile(os.path.join(os.path.dirname(pyd), d))
+                  in_sys = os.path.isfile(os.path.join(r"C:\Windows\System32", d))
+                  print(f"  {d:<38} | _internal={in_int} | pyd_dir={in_sub} | System32={in_sys}")
+          '@ | python -
 
       - name: Empaquetage du dossier Windows
         uses: actions/upload-artifact@v7
