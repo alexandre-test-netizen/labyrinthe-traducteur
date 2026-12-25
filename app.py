@@ -1,4 +1,23 @@
+import os
+import sys
+from pathlib import Path
+
+if sys.platform == "win32" and getattr(sys, "frozen", False):
+    _base = Path(sys.executable).resolve().parent
+    _internal = Path(getattr(sys, "_MEIPASS", _base / "_internal"))
+    _dll_dirs = [
+        str(d) for d in (_base, _internal, _internal / "sentencepiece") if d.is_dir()
+    ]
+    for _d in _dll_dirs:
+        try:
+            os.add_dll_directory(_d)
+        except OSError:
+            pass
+    if _dll_dirs:
+        os.environ["PATH"] = os.pathsep.join(_dll_dirs + [os.environ.get("PATH", "")])
+
 from __future__ import annotations
+
 
 import datetime
 import multiprocessing
