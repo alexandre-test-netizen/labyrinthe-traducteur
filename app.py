@@ -40,6 +40,8 @@ except Exception:
     _DND_IMPORTED = False
 
 from subtitle_engine import (
+    BILINGUAL_EN_IT,
+    BILINGUAL_FR_IT,
     LABYRINTHE_FONT_FILE,
     LANGUAGES,
     STYLE_LABYRINTHE,
@@ -70,6 +72,11 @@ if sys.platform == "win32":
 APP_TITLE = "Du Labyrinthe aux Hypothèses - Traducteur"
 MODE_NORMAL = "Normal"
 MODE_FR_IT = "FR / IT"
+MODE_EN_IT = "EN / IT"
+BILINGUAL_MODE_TO_PAIR: dict[str, str] = {
+    MODE_FR_IT: BILINGUAL_FR_IT,
+    MODE_EN_IT: BILINGUAL_EN_IT,
+}
 BATCH_SUBDIR_NAME = "traduits"
 
 
@@ -391,7 +398,7 @@ class SubtitleTranslatorApp(_AppBase):
         self.bilingual_mode_var = ctk.StringVar(value=MODE_FR_IT)
         self.bilingual_seg = ctk.CTkSegmentedButton(
             bilingual_row,
-            values=[MODE_NORMAL, MODE_FR_IT],
+            values=[MODE_NORMAL, MODE_FR_IT, MODE_EN_IT],
             variable=self.bilingual_mode_var,
             command=self._on_bilingual_mode_change,
         )
@@ -591,14 +598,14 @@ class SubtitleTranslatorApp(_AppBase):
     def _on_bilingual_mode_change(self, selected: str) -> None:
         if self.is_running:
             return
-        if selected == MODE_FR_IT:
+        if selected in BILINGUAL_MODE_TO_PAIR:
             if self._saved_normal_settings is None:
                 self._saved_normal_settings = (
                     self.tgt_var.get(),
                     self.mode_var.get(),
                     self.style_var.get(),
                 )
-            self.tgt_var.set("Français")
+            self.tgt_var.set("Anglais" if selected == MODE_EN_IT else "Français")
             self.mode_var.set("MP4 incrusté")
             self.style_var.set(STYLE_LABYRINTHE)
         else:
@@ -613,15 +620,17 @@ class SubtitleTranslatorApp(_AppBase):
     def _apply_mode_ui_state(self) -> None:
         if self.is_running:
             return
-        if self.bilingual_mode_var.get() == MODE_FR_IT:
+        selected = self.bilingual_mode_var.get()
+        if selected in BILINGUAL_MODE_TO_PAIR:
             self.tgt_menu.configure(state="disabled")
             self.tgt_label.configure(text_color=("gray55", "gray45"))
             self.mode_seg.configure(state="disabled")
             self.mode_label.configure(text_color=("gray55", "gray45"))
             self.style_menu.configure(state="disabled")
             self.style_label.configure(text_color=("gray55", "gray45"))
+            bottom_tag = "EN" if selected == MODE_EN_IT else "FR"
             self.bilingual_note_label.configure(
-                text="FR (Labyrinthe) en bas · IT (Classique blanc, discret) en haut · MP4 seul (sans .srt)"
+                text=f"{bottom_tag} (Labyrinthe) en bas · IT (Classique blanc, discret) en haut · MP4 seul (sans .srt)"
             )
         else:
             self.tgt_menu.configure(state="normal")
@@ -632,7 +641,7 @@ class SubtitleTranslatorApp(_AppBase):
             self._on_mode_change(self.mode_var.get())
 
     def _on_mode_change(self, selected_mode: str) -> None:
-        if self.is_running or self.bilingual_mode_var.get() == MODE_FR_IT:
+        if self.is_running or self.bilingual_mode_var.get() in BILINGUAL_MODE_TO_PAIR:
             return
         if selected_mode == "MP4 incrusté":
             self.style_menu.configure(state="normal")
@@ -857,18 +866,24 @@ class SubtitleTranslatorApp(_AppBase):
                 return False
         return True
 
-    def _current_run_params(self) -> tuple[str, str, str, str, str, bool]:
-        is_bilingual = self.bilingual_mode_var.get() == MODE_FR_IT
+    def _current_run_params(self) -> tuple[str, str, str, str, str, str | None]:
+        bilingual_pair = BILINGUAL_MODE_TO_PAIR.get(self.bilingual_mode_var.get())
+        is_bilingual = bilingual_pair is not None
         mode = "MP4 incrusté" if is_bilingual else self.mode_var.get()
         style = STYLE_LABYRINTHE if is_bilingual else self.style_var.get()
-        target = "Français" if is_bilingual else self.tgt_var.get()
+        if bilingual_pair == BILINGUAL_EN_IT:
+            target = "Anglais"
+        elif bilingual_pair == BILINGUAL_FR_IT:
+            target = "Français"
+        else:
+            target = self.tgt_var.get()
         return (
             self.src_var.get(),
             target,
             self.qual_var.get(),
             mode,
             style,
-            is_bilingual,
+            bilingual_pair,
         )
 
     def _start_translation(self) -> None:
@@ -983,7 +998,7 @@ class SubtitleTranslatorApp(_AppBase):
         qual_label: str,
         mode: str,
         style: str,
-        bilingual_fr_it: bool,
+        bilingual_pair: str | None,
     ) -> None:
         try:
             result = process_video(
@@ -997,7 +1012,7 @@ class SubtitleTranslatorApp(_AppBase):
                     ("progress", frac, msg)
                 ),
                 cancel_event=self.cancel_event,
-                bilingual_fr_it=bilingual_fr_it,
+                bilingual_pair=bilingual_pair,
             )
             self.msg_queue.put(("done", result))
         except CancelledError:
@@ -1017,7 +1032,7 @@ class SubtitleTranslatorApp(_AppBase):
         qual_label: str,
         mode: str,
         style: str,
-        bilingual_fr_it: bool,
+        bilingual_pair: str | None,
     ) -> None:
         succeeded: list[ProcessResult] = []
         skipped: list[Path] = []
@@ -1032,7 +1047,7 @@ class SubtitleTranslatorApp(_AppBase):
                 video_path=vp,
                 target_label=tgt_label,
                 output_mode=mode,
-                bilingual_fr_it=bilingual_fr_it,
+                bilingual_pair=bilingual_pair,
                 output_dir=output_dir,
             )
             if skip_existing and out_path.is_file() and out_path.stat().st_size > 0:
@@ -1243,7 +1258,7 @@ class SubtitleTranslatorApp(_AppBase):
                     subtitle_style=style,
                     progress_cb=_make_cb(),
                     cancel_event=self.cancel_event,
-                    bilingual_fr_it=bilingual_fr_it,
+                    bilingual_pair=bilingual_pair,
                     output_dir=output_dir,
                     whisper_model=whisper_model,
                     translator_cache=translator_cache,
@@ -1311,10 +1326,14 @@ class SubtitleTranslatorApp(_AppBase):
                     )
                     self.progress.set(1.0)
                     if result.bilingual:
+                        bottom_tag = (
+                            "EN" if result.bilingual_pair == BILINGUAL_EN_IT else "FR"
+                        )
                         self.status_label.configure(
                             text=(
-                                f"Terminé ({result.source_lang} → FR / IT) : "
-                                f"{result.sentence_count} phrases incrustées (bas FR + haut IT).\n"
+                                f"Terminé ({result.source_lang} → {bottom_tag} / IT) : "
+                                f"{result.sentence_count} phrases incrustées "
+                                f"(bas {bottom_tag} + haut IT).\n"
                                 f"Fichier : {result.final_path.name}"
                             )
                         )

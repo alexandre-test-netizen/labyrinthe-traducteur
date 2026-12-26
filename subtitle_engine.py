@@ -1,5 +1,3 @@
-from __future__ import annotations
-
 import os
 import re
 import shutil
@@ -116,6 +114,14 @@ STYLE_LABYRINTHE = "Sous titre Labyrinthe"
 STYLE_CLASSIC = "Classique blanc"
 SUBTITLE_STYLES: list[str] = [STYLE_LABYRINTHE, STYLE_CLASSIC]
 
+# Modes bilingues supportés : identifiant -> (code bas, code haut, tag bas, tag haut, suffixe sortie)
+BILINGUAL_FR_IT = "fr-it"
+BILINGUAL_EN_IT = "en-it"
+BILINGUAL_PAIRS: dict[str, tuple[str, str, str, str, str]] = {
+    BILINGUAL_FR_IT: ("fr", "it", "FR", "IT", ".fr-it.sous-titres.mp4"),
+    BILINGUAL_EN_IT: ("en", "it", "EN", "IT", ".en-it.sous-titres.mp4"),
+}
+
 # Couleurs du style "Sous titre Labyrinthe"
 LABYRINTHE_FONT_FILE = "Trocchi-Regular.ttf"
 LABYRINTHE_FONT_NAME = "Trocchi"
@@ -175,6 +181,7 @@ class ProcessResult:
     srt_path: Path | None
     final_path: Path
     bilingual: bool = False
+    bilingual_pair: str | None = None
 
 
 def _check_cancel(cancel_event: threading.Event | None) -> None:
@@ -1093,10 +1100,16 @@ def expected_output_path(
     output_mode: str,
     bilingual_fr_it: bool = False,
     output_dir: Path | None = None,
+    bilingual_pair: str | None = None,
 ) -> Path:
     """Calcule le chemin exact du fichier final produit pour un jeu de réglages."""
-    if bilingual_fr_it:
-        return _safe_output_path(video_path, ".fr-it.sous-titres.mp4", output_dir)
+    active_pair = bilingual_pair or (BILINGUAL_FR_IT if bilingual_fr_it else None)
+    if active_pair is not None:
+        if active_pair not in BILINGUAL_PAIRS:
+            raise ValueError(f"Mode bilingue inconnu : {active_pair}")
+        return _safe_output_path(
+            video_path, BILINGUAL_PAIRS[active_pair][4], output_dir
+        )
     tgt_code = LANGUAGES[target_label][0]
     if output_mode == "MKV activable":
         return _safe_output_path(video_path, f".{tgt_code}.mkv", output_dir)
@@ -1304,13 +1317,17 @@ def process_video(
     output_dir: Path | None = None,
     whisper_model: WhisperModel | None = None,
     translator_cache: dict[tuple[str, str], object] | None = None,
+    bilingual_pair: str | None = None,
 ) -> ProcessResult:
     """Pipeline complet : transcription -> phrases -> traduction(s) -> .srt / MKV / MP4."""
     video_path = video_path.resolve()
     if not video_path.is_file():
         raise FileNotFoundError(f"Vidéo introuvable : {video_path}")
 
-    if bilingual_fr_it:
+    active_pair = bilingual_pair or (BILINGUAL_FR_IT if bilingual_fr_it else None)
+    if active_pair is not None:
+        if active_pair not in BILINGUAL_PAIRS:
+            raise ValueError(f"Mode bilingue inconnu : {active_pair}")
         output_mode = "MP4 incrusté"
         subtitle_style = STYLE_LABYRINTHE
 
@@ -1379,7 +1396,7 @@ def process_video(
             )
         if duration > 0:
             ratio = min(1.0, float(seg.end) / duration)
-            transcribe_span = 0.42 if bilingual_fr_it else 0.47
+            transcribe_span = 0.42 if active_pair is not None else 0.47
             progress_cb(
                 0.08 + ratio * transcribe_span,
                 f"Transcription : {int(ratio * 100)} % ({len(words)} mots)…",
@@ -1391,66 +1408,73 @@ def process_video(
     _check_cancel(cancel_event)
     detected_lang = (src_code or info.language or "en").lower().split("-")[0]
 
-    # Mode FR / IT : incrustation bilingue MP4 seule (aucun fichier .srt créé)
-    if bilingual_fr_it and ffmpeg:
+    # Mode bilingue (FR / IT ou EN / IT) : incrustation MP4 seule (aucun fichier .srt créé)
+    if active_pair is not None and ffmpeg:
+        bottom_code, top_code, bottom_tag, top_tag, out_suffix = BILINGUAL_PAIRS[
+            active_pair
+        ]
         progress_cb(0.51, "Reconstruction des phrases complètes…")
         sentences = reconstruct_sentences(words)
 
-        fr_sentences = _translate_sentences(
+        bottom_sentences = _translate_sentences(
             sentences=sentences,
             src_code=detected_lang,
-            tgt_code="fr",
+            tgt_code=bottom_code,
             progress_cb=progress_cb,
             cancel_event=cancel_event,
             p_start=0.52,
             p_end=0.71,
-            label_prefix="Traduction FR (bas)",
+            label_prefix=f"Traduction {bottom_tag} (bas)",
             translator_cache=translator_cache,
         )
-        it_sentences = _translate_sentences(
+        top_sentences = _translate_sentences(
             sentences=sentences,
             src_code=detected_lang,
-            tgt_code="it",
+            tgt_code=top_code,
             progress_cb=progress_cb,
             cancel_event=cancel_event,
             p_start=0.72,
             p_end=0.91,
-            label_prefix="Traduction IT (haut)",
+            label_prefix=f"Traduction {top_tag} (haut)",
             translator_cache=translator_cache,
         )
 
         _check_cancel(cancel_event)
-        progress_cb(0.92, "Découpage lisible des sous-titres FR et IT…")
-        fr_entries = build_srt_entries(fr_sentences)
-        it_entries = build_srt_entries(it_sentences)
+        progress_cb(
+            0.92, f"Découpage lisible des sous-titres {bottom_tag} et {top_tag}…"
+        )
+        bottom_entries = build_srt_entries(bottom_sentences)
+        top_entries = build_srt_entries(top_sentences)
 
         if output_dir is not None:
             output_dir.mkdir(parents=True, exist_ok=True)
-        final_path = _safe_output_path(video_path, ".fr-it.sous-titres.mp4", output_dir)
+        final_path = _safe_output_path(video_path, out_suffix, output_dir)
         progress_cb(
             0.94,
-            "Incrustation FR (Labyrinthe, bas) + IT (Classique blanc, haut)…",
+            f"Incrustation {bottom_tag} (Labyrinthe, bas) + {top_tag} (Classique blanc, haut)…",
         )
         burn_bilingual_fr_it_mp4(
             ffmpeg=ffmpeg,
             video_path=video_path,
-            fr_entries=fr_entries,
-            it_entries=it_entries,
+            fr_entries=bottom_entries,
+            it_entries=top_entries,
             out_mp4=final_path,
             cancel_event=cancel_event,
         )
 
         progress_cb(
-            1.0, f"Terminé (FR / IT) ! {len(sentences)} phrases → {final_path.name}"
+            1.0,
+            f"Terminé ({bottom_tag} / {top_tag}) ! {len(sentences)} phrases → {final_path.name}",
         )
         return ProcessResult(
             source_lang=detected_lang,
-            target_lang="fr+it",
+            target_lang=f"{bottom_code}+{top_code}",
             sentence_count=len(sentences),
-            cue_count=len(fr_entries),
+            cue_count=len(bottom_entries),
             srt_path=None,
             final_path=final_path,
             bilingual=True,
+            bilingual_pair=active_pair,
         )
 
     # Mode Normal
