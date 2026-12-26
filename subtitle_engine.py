@@ -122,6 +122,101 @@ BILINGUAL_PAIRS: dict[str, tuple[str, str, str, str, str]] = {
     BILINGUAL_EN_IT: ("en", "it", "EN", "IT", ".en-it.sous-titres.mp4"),
 }
 
+# Moteurs de traduction disponibles
+ENGINE_ARGOS = "Argos (rapide)"
+ENGINE_NLLB_600M = "NLLB-200 600M"
+ENGINE_NLLB_1_3B = "NLLB-200 1.3B"
+TRANSLATION_ENGINES: list[str] = [
+    ENGINE_ARGOS,
+    ENGINE_NLLB_600M,
+    ENGINE_NLLB_1_3B,
+]
+
+# Modèles NLLB-200 au format CTranslate2 int8 : libellé -> (dossier local, repo Hugging Face)
+NLLB_MODELS: dict[str, tuple[str, str]] = {
+    ENGINE_NLLB_600M: (
+        "nllb-200-distilled-600M-ct2-int8",
+        "JustFrederik/nllb-200-distilled-600M-ct2-int8",
+    ),
+    ENGINE_NLLB_1_3B: (
+        "nllb-200-distilled-1.3B-ct2-int8",
+        "OpenNMT/nllb-200-distilled-1.3B-ct2-int8",
+    ),
+}
+
+# Codes ISO 639-1 -> FLORES-200 (utilisés par NLLB-200)
+FLORES_CODES: dict[str, str] = {
+    "fr": "fra_Latn",
+    "en": "eng_Latn",
+    "es": "spa_Latn",
+    "de": "deu_Latn",
+    "it": "ita_Latn",
+    "pt": "por_Latn",
+    "nl": "nld_Latn",
+    "fi": "fin_Latn",
+    "sv": "swe_Latn",
+    "ru": "rus_Cyrl",
+    "pl": "pol_Latn",
+    "ar": "arb_Arab",
+    "zh": "zho_Hans",
+    "ja": "jpn_Jpan",
+    "ko": "kor_Hang",
+    # Langues source additionnelles courantes (détection auto Whisper)
+    "da": "dan_Latn",
+    "no": "nob_Latn",
+    "nb": "nob_Latn",
+    "tr": "tur_Latn",
+    "uk": "ukr_Cyrl",
+    "ro": "ron_Latn",
+    "el": "ell_Grek",
+    "cs": "ces_Latn",
+    "hu": "hun_Latn",
+    "bg": "bul_Cyrl",
+    "sk": "slk_Latn",
+    "sl": "slv_Latn",
+    "hr": "hrv_Latn",
+    "ca": "cat_Latn",
+    "he": "heb_Hebr",
+    "hi": "hin_Deva",
+    "vi": "vie_Latn",
+    "th": "tha_Thai",
+    "id": "ind_Latn",
+}
+
+# Niveaux de réduction de bruit / filtrage anti-silence (Silero VAD dans faster-whisper)
+VAD_OFF = "Désactivé (aucune coupure)"
+VAD_SOFT = "Doux (voix faibles / musique)"
+VAD_BALANCED = "Équilibré (défaut)"
+VAD_STRICT = "Strict (fond très bruité)"
+NOISE_REDUCTION_MODES: dict[str, tuple[bool, dict | None]] = {
+    VAD_OFF: (False, None),
+    VAD_SOFT: (
+        True,
+        {
+            "threshold": 0.30,
+            "min_silence_duration_ms": 1200,
+            "speech_pad_ms": 500,
+        },
+    ),
+    VAD_BALANCED: (
+        True,
+        {
+            "threshold": 0.45,
+            "min_silence_duration_ms": 800,
+            "speech_pad_ms": 400,
+        },
+    ),
+    VAD_STRICT: (
+        True,
+        {
+            "threshold": 0.65,
+            "min_silence_duration_ms": 450,
+            "speech_pad_ms": 250,
+        },
+    ),
+}
+NOISE_REDUCTION_DEFAULT = VAD_BALANCED
+
 # Couleurs du style "Sous titre Labyrinthe"
 LABYRINTHE_FONT_FILE = "Trocchi-Regular.ttf"
 LABYRINTHE_FONT_NAME = "Trocchi"
@@ -447,6 +542,182 @@ def ensure_argos_translation(src: str, tgt: str, status_cb: Callable[[str], None
     return translation
 
 
+def get_models_dir() -> Path:
+    """Dossier local (hors exécutable) où sont stockés les modèles NLLB-200."""
+    if getattr(sys, "frozen", False):
+        base = Path(sys.executable).resolve().parent
+    else:
+        base = Path(__file__).resolve().parent
+    models_dir = base / "models"
+    models_dir.mkdir(parents=True, exist_ok=True)
+    return models_dir
+
+
+class _NllbTranslator:
+    def __init__(
+        self,
+        model_dir: Path,
+        sp_model_path: Path,
+        cpu_threads: int,
+    ) -> None:
+        try:
+            import ctranslate2
+            import sentencepiece as spm
+        except Exception as exc:
+            raise RuntimeError(
+                "Les bibliothèques ctranslate2 / sentencepiece sont requises pour NLLB-200.\n"
+                f"Détail : {exc}"
+            ) from exc
+
+        self.sp = spm.SentencePieceProcessor()
+        self.sp.load(str(sp_model_path))
+        self.translator = ctranslate2.Translator(
+            str(model_dir),
+            device="cpu",
+            compute_type="int8",
+            intra_threads=cpu_threads,
+        )
+
+    def translate_batch(
+        self,
+        texts: list[str],
+        src_flores: str,
+        tgt_flores: str,
+        beam_size: int = 4,
+    ) -> list[str]:
+        if not texts:
+            return []
+        cleaned = [re.sub(r"\s+", " ", t).strip() for t in texts]
+        source_tokens = [
+            [src_flores] + self.sp.encode(t, out_type=str) + ["</s>"]
+            for t in cleaned
+        ]
+        target_prefix = [[tgt_flores]] * len(cleaned)
+        results = self.translator.translate_batch(
+            source_tokens,
+            target_prefix=target_prefix,
+            beam_size=beam_size,
+            max_decoding_length=512,
+            repetition_penalty=1.05,
+        )
+        outputs: list[str] = []
+        skip_tokens = {tgt_flores, "</s>", "<s>", "<pad>"}
+        for orig, res in zip(cleaned, results):
+            hyp = list(res.hypotheses[0]) if res.hypotheses else []
+            hyp = [tok for tok in hyp if tok not in skip_tokens]
+            decoded = self.sp.decode(hyp).strip()
+            outputs.append(decoded or orig)
+        return outputs
+
+
+def _find_local_sp_model(model_dir: Path) -> Path | None:
+    for name in (
+        "sentencepiece.bpe.model",
+        "flores200_sacrebleu_tokenizer_spm.model",
+    ):
+        cand = model_dir / name
+        if cand.is_file() and cand.stat().st_size > 0:
+            return cand
+    for cand in sorted(model_dir.glob("*.model")):
+        if cand.is_file() and cand.stat().st_size > 0:
+            return cand
+    return None
+
+
+def _download_nllb_tokenizer(
+    model_dir: Path,
+    repo_id: str,
+    status_cb: Callable[[str], None],
+) -> Path:
+    local_sp = _find_local_sp_model(model_dir)
+    if local_sp is not None:
+        return local_sp
+
+    from huggingface_hub import hf_hub_download
+
+    status_cb("Téléchargement du tokenizer NLLB-200 (1re fois uniquement)…")
+    candidates = [
+        (repo_id, "sentencepiece.bpe.model"),
+        (repo_id, "flores200_sacrebleu_tokenizer_spm.model"),
+        ("facebook/nllb-200-distilled-600M", "sentencepiece.bpe.model"),
+        (
+            "JustFrederik/nllb-200-distilled-600M-ct2-int8",
+            "sentencepiece.bpe.model",
+        ),
+    ]
+    last_err: Exception | None = None
+    for tok_repo, tok_file in candidates:
+        try:
+            downloaded = Path(
+                hf_hub_download(
+                    repo_id=tok_repo,
+                    filename=tok_file,
+                    local_dir=str(model_dir),
+                )
+            )
+            if downloaded.is_file() and downloaded.stat().st_size > 0:
+                return downloaded
+        except Exception as exc:
+            last_err = exc
+    raise RuntimeError(
+        "Impossible de télécharger le tokenizer SentencePiece pour NLLB-200."
+        + (f"\nDétail : {last_err}" if last_err else "")
+    )
+
+
+def ensure_nllb_translator(
+    engine_label: str,
+    status_cb: Callable[[str], None],
+    cancel_event: threading.Event | None = None,
+    translator_cache: dict[tuple[str, str], object] | None = None,
+) -> _NllbTranslator:
+    cache_key = ("__nllb__", engine_label)
+    if translator_cache is not None and cache_key in translator_cache:
+        return translator_cache[cache_key]  # type: ignore[return-value]
+
+    folder_name, repo_id = NLLB_MODELS[engine_label]
+    model_dir = get_models_dir() / folder_name
+    model_bin = model_dir / "model.bin"
+
+    os.environ.setdefault("HF_HUB_DISABLE_PROGRESS_BARS", "1")
+    if not (model_bin.is_file() and model_bin.stat().st_size > 0):
+        _check_cancel(cancel_event)
+        status_cb(
+            f"Téléchargement de {engine_label} (1re fois uniquement, patientez)…"
+        )
+        model_dir.mkdir(parents=True, exist_ok=True)
+        try:
+            from huggingface_hub import snapshot_download
+
+            snapshot_download(
+                repo_id=repo_id,
+                local_dir=str(model_dir),
+                allow_patterns=["*.bin", "*.json", "*.txt", "*.model"],
+            )
+        except Exception as exc:
+            raise RuntimeError(
+                f"Impossible de télécharger {engine_label} ({repo_id}).\n"
+                "Vérifiez votre connexion Internet (requis uniquement la 1re fois) "
+                "ou sélectionnez le moteur « Argos (rapide) ».\n"
+                f"Détail : {exc}"
+            ) from exc
+
+    _check_cancel(cancel_event)
+    sp_path = _download_nllb_tokenizer(model_dir, repo_id, status_cb)
+    _check_cancel(cancel_event)
+
+    status_cb(f"Chargement du modèle {engine_label} en mémoire…")
+    cpu_threads = max(1, (os.cpu_count() or 4) - 1)
+    nllb = _NllbTranslator(
+        model_dir=model_dir,
+        sp_model_path=sp_path,
+        cpu_threads=cpu_threads,
+    )
+    if translator_cache is not None:
+        translator_cache[cache_key] = nllb
+    return nllb
+
+
 def _translate_sentences(
     sentences: list[Sentence],
     src_code: str,
@@ -457,10 +728,46 @@ def _translate_sentences(
     p_end: float,
     label_prefix: str,
     translator_cache: dict[tuple[str, str], object] | None = None,
+    translation_engine: str = ENGINE_ARGOS,
 ) -> list[Sentence]:
     if src_code == tgt_code:
         progress_cb(p_end, f"{label_prefix} : même langue détectée, texte conservé…")
         return [Sentence(s.start, s.end, s.text) for s in sentences]
+
+    total = len(sentences)
+    if translation_engine in NLLB_MODELS:
+        src_flores = FLORES_CODES.get(src_code)
+        tgt_flores = FLORES_CODES.get(tgt_code)
+        if not src_flores or not tgt_flores:
+            raise RuntimeError(
+                f"Paire non prise en charge par NLLB-200 ({src_code} → {tgt_code}). "
+                "Sélectionnez explicitement la langue audio ou utilisez Argos."
+            )
+        nllb = ensure_nllb_translator(
+            engine_label=translation_engine,
+            status_cb=lambda msg: progress_cb(p_start, msg),
+            cancel_event=cancel_event,
+            translator_cache=translator_cache,
+        )
+        translated: list[Sentence] = []
+        batch_size = 8
+        for start_i in range(0, total, batch_size):
+            _check_cancel(cancel_event)
+            chunk = sentences[start_i : start_i + batch_size]
+            out_texts = nllb.translate_batch(
+                [s.text for s in chunk],
+                src_flores=src_flores,
+                tgt_flores=tgt_flores,
+            )
+            for sent, t_text in zip(chunk, out_texts):
+                translated.append(Sentence(sent.start, sent.end, t_text or sent.text))
+            done = min(total, start_i + len(chunk))
+            ratio = done / max(1, total)
+            progress_cb(
+                p_start + ratio * (p_end - p_start),
+                f"{label_prefix} (NLLB) : {done} / {total}…",
+            )
+        return translated
 
     cache_key = (src_code, tgt_code)
     translator = (
@@ -473,8 +780,7 @@ def _translate_sentences(
         if translator_cache is not None:
             translator_cache[cache_key] = translator
 
-    total = len(sentences)
-    translated: list[Sentence] = []
+    translated = []
     for idx, sent in enumerate(sentences, start=1):
         _check_cancel(cancel_event)
         translated_text = translator.translate(sent.text).strip()
@@ -1318,6 +1624,8 @@ def process_video(
     whisper_model: WhisperModel | None = None,
     translator_cache: dict[tuple[str, str], object] | None = None,
     bilingual_pair: str | None = None,
+    translation_engine: str = ENGINE_ARGOS,
+    noise_reduction: str = NOISE_REDUCTION_DEFAULT,
 ) -> ProcessResult:
     """Pipeline complet : transcription -> phrases -> traduction(s) -> .srt / MKV / MP4."""
     video_path = video_path.resolve()
@@ -1361,15 +1669,19 @@ def process_video(
         progress_cb(0.05, f"Modèle Whisper ({model_size}) prêt…")
 
     _check_cancel(cancel_event)
-    progress_cb(0.08, "Transcription audio en cours (mot par mot)…")
-    segments, info = model.transcribe(
-        str(video_path),
-        language=src_code,
-        word_timestamps=True,
-        vad_filter=True,
-        vad_parameters={"min_silence_duration_ms": 500},
-        beam_size=5,
+    vad_enabled, vad_params = NOISE_REDUCTION_MODES.get(
+        noise_reduction, NOISE_REDUCTION_MODES[NOISE_REDUCTION_DEFAULT]
     )
+    progress_cb(0.08, f"Transcription audio en cours (VAD : {noise_reduction})…")
+    transcribe_kwargs: dict = {
+        "language": src_code,
+        "word_timestamps": True,
+        "vad_filter": vad_enabled,
+        "beam_size": 5,
+    }
+    if vad_enabled and vad_params is not None:
+        transcribe_kwargs["vad_parameters"] = vad_params
+    segments, info = model.transcribe(str(video_path), **transcribe_kwargs)
 
     duration = float(info.duration or 0.0)
     words: list[dict] = []
@@ -1405,6 +1717,10 @@ def process_video(
     if not words:
         raise RuntimeError("Aucune parole détectée dans cette vidéo.")
 
+    # Partage le cache en mémoire entre les deux pistes d'un mode bilingue
+    if translator_cache is None:
+        translator_cache = {}
+
     _check_cancel(cancel_event)
     detected_lang = (src_code or info.language or "en").lower().split("-")[0]
 
@@ -1426,6 +1742,7 @@ def process_video(
             p_end=0.71,
             label_prefix=f"Traduction {bottom_tag} (bas)",
             translator_cache=translator_cache,
+            translation_engine=translation_engine,
         )
         top_sentences = _translate_sentences(
             sentences=sentences,
@@ -1437,6 +1754,7 @@ def process_video(
             p_end=0.91,
             label_prefix=f"Traduction {top_tag} (haut)",
             translator_cache=translator_cache,
+            translation_engine=translation_engine,
         )
 
         _check_cancel(cancel_event)
@@ -1491,6 +1809,7 @@ def process_video(
         p_end=0.90,
         label_prefix="Traduction phrase par phrase",
         translator_cache=translator_cache,
+        translation_engine=translation_engine,
     )
 
     _check_cancel(cancel_event)

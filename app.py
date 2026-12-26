@@ -42,7 +42,16 @@ except Exception:
 from subtitle_engine import (
     BILINGUAL_EN_IT,
     BILINGUAL_FR_IT,
+    ENGINE_ARGOS,
+    ENGINE_NLLB_1_3B,
+    ENGINE_NLLB_600M,
     LABYRINTHE_FONT_FILE,
+    NOISE_REDUCTION_DEFAULT,
+    NOISE_REDUCTION_MODES,
+    TRANSLATION_ENGINES,
+    VAD_OFF,
+    VAD_SOFT,
+    VAD_STRICT,
     LANGUAGES,
     STYLE_LABYRINTHE,
     SUBTITLE_STYLES,
@@ -193,8 +202,8 @@ class SubtitleTranslatorApp(_AppBase):
         ctk.set_default_color_theme("blue")
 
         self.title(APP_TITLE)
-        self.geometry("720x725")
-        self.minsize(660, 685)
+        self.geometry("720x805")
+        self.minsize(660, 760)
 
         self.video_path: Path | None = None
         self.folder_path: Path | None = None
@@ -212,6 +221,7 @@ class SubtitleTranslatorApp(_AppBase):
         self._build_ui()
         self._register_window_drop_zone()
         self._apply_mode_ui_state()
+        self._refresh_engine_vad_note()
         self._apply_batch_options_state()
         self._refresh_primary_btn_label()
         self.after(100, self._poll_queue)
@@ -386,6 +396,46 @@ class SubtitleTranslatorApp(_AppBase):
             values=list(WHISPER_MODELS.keys()),
         )
         self.qual_menu.grid(row=1, column=2, sticky="ew", padx=12, pady=(0, 12))
+
+        ctk.CTkLabel(opts_frame, text="Moteur de traduction").grid(
+            row=2, column=0, sticky="w", padx=12, pady=(0, 2)
+        )
+        ctk.CTkLabel(opts_frame, text="Réduction de bruit (VAD)").grid(
+            row=2, column=1, columnspan=2, sticky="w", padx=12, pady=(0, 2)
+        )
+
+        self.engine_var = ctk.StringVar(value=ENGINE_ARGOS)
+        self.engine_menu = ctk.CTkOptionMenu(
+            opts_frame,
+            variable=self.engine_var,
+            values=TRANSLATION_ENGINES,
+            command=self._on_engine_or_vad_change,
+        )
+        self.engine_menu.grid(row=3, column=0, sticky="ew", padx=12, pady=(0, 6))
+
+        self.vad_var = ctk.StringVar(value=NOISE_REDUCTION_DEFAULT)
+        self.vad_menu = ctk.CTkOptionMenu(
+            opts_frame,
+            variable=self.vad_var,
+            values=list(NOISE_REDUCTION_MODES.keys()),
+            command=self._on_engine_or_vad_change,
+        )
+        self.vad_menu.grid(
+            row=3, column=1, columnspan=2, sticky="ew", padx=12, pady=(0, 6)
+        )
+
+        self.engine_vad_note_label = ctk.CTkLabel(
+            opts_frame,
+            text="",
+            anchor="w",
+            wraplength=630,
+            justify="left",
+            font=ctk.CTkFont(size=11),
+            text_color=("gray35", "gray65"),
+        )
+        self.engine_vad_note_label.grid(
+            row=4, column=0, columnspan=3, sticky="ew", padx=12, pady=(0, 10)
+        )
 
         # Mode bilingue + Format de sortie + style d'incrustation
         out_frame = ctk.CTkFrame(container)
@@ -640,6 +690,30 @@ class SubtitleTranslatorApp(_AppBase):
             self.bilingual_note_label.configure(text="")
             self._on_mode_change(self.mode_var.get())
 
+    def _on_engine_or_vad_change(self, _value: str) -> None:
+        self._refresh_engine_vad_note()
+
+    def _refresh_engine_vad_note(self) -> None:
+        engine = self.engine_var.get()
+        vad = self.vad_var.get()
+        if engine == ENGINE_NLLB_600M:
+            eng_txt = "NLLB-200 600M (~580 Mo au 1er usage, rapide, non commercial)"
+        elif engine == ENGINE_NLLB_1_3B:
+            eng_txt = "NLLB-200 1.3B (~1,4 Go au 1er usage, plus fin, non commercial)"
+        else:
+            eng_txt = "Argos (léger et rapide)"
+
+        if vad == VAD_OFF:
+            vad_txt = "VAD coupé (garde tout ; parasites possibles sur silences)"
+        elif vad == VAD_SOFT:
+            vad_txt = "VAD doux (voix faibles / musique)"
+        elif vad == VAD_STRICT:
+            vad_txt = "VAD strict (coupe le bruit fort)"
+        else:
+            vad_txt = "VAD équilibré"
+
+        self.engine_vad_note_label.configure(text=f"{eng_txt} · {vad_txt}")
+
     def _on_mode_change(self, selected_mode: str) -> None:
         if self.is_running or self.bilingual_mode_var.get() in BILINGUAL_MODE_TO_PAIR:
             return
@@ -774,6 +848,8 @@ class SubtitleTranslatorApp(_AppBase):
         self.pick_folder_btn.configure(state=state)
         self.src_menu.configure(state=state)
         self.qual_menu.configure(state=state)
+        self.engine_menu.configure(state=state)
+        self.vad_menu.configure(state=state)
         self.bilingual_seg.configure(state=state)
 
         self.graceful_stop_btn.pack_forget()
@@ -866,7 +942,9 @@ class SubtitleTranslatorApp(_AppBase):
                 return False
         return True
 
-    def _current_run_params(self) -> tuple[str, str, str, str, str, str | None]:
+    def _current_run_params(
+        self,
+    ) -> tuple[str, str, str, str, str, str | None, str, str]:
         bilingual_pair = BILINGUAL_MODE_TO_PAIR.get(self.bilingual_mode_var.get())
         is_bilingual = bilingual_pair is not None
         mode = "MP4 incrusté" if is_bilingual else self.mode_var.get()
@@ -884,6 +962,8 @@ class SubtitleTranslatorApp(_AppBase):
             mode,
             style,
             bilingual_pair,
+            self.engine_var.get(),
+            self.vad_var.get(),
         )
 
     def _start_translation(self) -> None:
@@ -894,7 +974,16 @@ class SubtitleTranslatorApp(_AppBase):
             )
             return
 
-        src_label, target, qual_label, mode, style, is_bilingual = (
+        (
+            src_label,
+            target,
+            qual_label,
+            mode,
+            style,
+            bilingual_pair,
+            translation_engine,
+            noise_reduction,
+        ) = (
             self._current_run_params()
         )
         if not self._validate_prerequisites(mode, style):
@@ -924,7 +1013,9 @@ class SubtitleTranslatorApp(_AppBase):
                 qual_label,
                 mode,
                 style,
-                is_bilingual,
+                bilingual_pair,
+                translation_engine,
+                noise_reduction,
             ),
             daemon=True,
         )
@@ -944,7 +1035,16 @@ class SubtitleTranslatorApp(_AppBase):
             self._refresh_primary_btn_label()
             return
 
-        src_label, target, qual_label, mode, style, is_bilingual = (
+        (
+            src_label,
+            target,
+            qual_label,
+            mode,
+            style,
+            bilingual_pair,
+            translation_engine,
+            noise_reduction,
+        ) = (
             self._current_run_params()
         )
         if not self._validate_prerequisites(mode, style):
@@ -984,7 +1084,9 @@ class SubtitleTranslatorApp(_AppBase):
                 qual_label,
                 mode,
                 style,
-                is_bilingual,
+                bilingual_pair,
+                translation_engine,
+                noise_reduction,
             ),
             daemon=True,
         )
@@ -999,6 +1101,8 @@ class SubtitleTranslatorApp(_AppBase):
         mode: str,
         style: str,
         bilingual_pair: str | None,
+        translation_engine: str,
+        noise_reduction: str,
     ) -> None:
         try:
             result = process_video(
@@ -1013,6 +1117,8 @@ class SubtitleTranslatorApp(_AppBase):
                 ),
                 cancel_event=self.cancel_event,
                 bilingual_pair=bilingual_pair,
+                translation_engine=translation_engine,
+                noise_reduction=noise_reduction,
             )
             self.msg_queue.put(("done", result))
         except CancelledError:
@@ -1033,6 +1139,8 @@ class SubtitleTranslatorApp(_AppBase):
         mode: str,
         style: str,
         bilingual_pair: str | None,
+        translation_engine: str,
+        noise_reduction: str,
     ) -> None:
         succeeded: list[ProcessResult] = []
         skipped: list[Path] = []
@@ -1262,6 +1370,8 @@ class SubtitleTranslatorApp(_AppBase):
                     output_dir=output_dir,
                     whisper_model=whisper_model,
                     translator_cache=translator_cache,
+                    translation_engine=translation_engine,
+                    noise_reduction=noise_reduction,
                 )
                 elapsed_this = max(0.01, time.monotonic() - cur_start)
                 succeeded.append(result)
