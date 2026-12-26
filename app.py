@@ -319,7 +319,7 @@ class SubtitleTranslatorApp(_AppBase):
         bilingual_row.pack(fill="x", padx=12, pady=(12, 4))
         ctk.CTkLabel(bilingual_row, text="Mode").pack(side="left")
 
-        self.bilingual_mode_var = ctk.StringVar(value=MODE_NORMAL)
+        self.bilingual_mode_var = ctk.StringVar(value=MODE_FR_IT)
         self.bilingual_seg = ctk.CTkSegmentedButton(
             bilingual_row,
             values=[MODE_NORMAL, MODE_FR_IT],
