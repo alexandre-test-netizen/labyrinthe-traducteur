@@ -82,6 +82,8 @@ if not getattr(torch.load, "_labyrinthe_patched", False):
     _compat_torch_load._labyrinthe_patched = True  # type: ignore[attr-defined]
     torch.load = _compat_torch_load
 
+VIDEO_EXTENSIONS = {".mp4", ".mkv", ".avi", ".mov", ".webm", ".wmv", ".m4v", ".flv"}
+
 # Nom affiché -> (code ISO 639-1 pour Whisper/Argos, code ISO 639-2 pour MKV)
 LANGUAGES: dict[str, tuple[str, str]] = {
     "Français": ("fr", "fre"),
@@ -100,6 +102,10 @@ LANGUAGES: dict[str, tuple[str, str]] = {
     "Japonais": ("ja", "jpn"),
     "Coréen": ("ko", "kor"),
 }
+
+_LANG_ISO2_PATTERN = "|".join(re.escape(v[0]) for v in LANGUAGES.values())
+_GENERATED_MKV_RE = re.compile(rf"\.(?:{_LANG_ISO2_PATTERN})\.mkv$", re.IGNORECASE)
+_GENERATED_MP4_RE = re.compile(r"\.sous-titres\.mp4$", re.IGNORECASE)
 
 WHISPER_MODELS: dict[str, str] = {
     "Rapide (small)": "small",
@@ -205,6 +211,85 @@ def find_font(filename: str = LABYRINTHE_FONT_FILE) -> Path | None:
         if path.is_file():
             return path
     return None
+
+
+def is_generated_output_file(path: Path) -> bool:
+    """Identifie les vidéos déjà générées par le Traducteur pour éviter de les retraduire."""
+    name = path.name.lower()
+    return bool(_GENERATED_MP4_RE.search(name) or _GENERATED_MKV_RE.search(name))
+
+
+def list_folder_videos(folder: Path) -> tuple[list[Path], int]:
+    """Liste les vidéos au premier niveau d'un dossier (ordre alphabétique), sans les sorties générées."""
+    videos: list[Path] = []
+    excluded_count = 0
+    for item in sorted(folder.iterdir(), key=lambda p: p.name.lower()):
+        if not item.is_file():
+            continue
+        if item.suffix.lower() not in VIDEO_EXTENSIONS:
+            continue
+        if is_generated_output_file(item):
+            excluded_count += 1
+            continue
+        videos.append(item.resolve())
+    return videos, excluded_count
+
+
+def load_whisper_model(model_size: str) -> WhisperModel:
+    """Charge un modèle Whisper CPU int8 réutilisable sur tout un lot."""
+    cpu_threads = max(1, (os.cpu_count() or 4) - 1)
+    return WhisperModel(
+        model_size,
+        device="cpu",
+        compute_type="int8",
+        cpu_threads=cpu_threads,
+    )
+
+
+def get_video_duration(video_path: Path, ffmpeg: str | None = None) -> float:
+    """Retourne la durée vidéo en secondes (utile pour la progression pondérée et l'estimation)."""
+    try:
+        with av.open(str(video_path)) as container:
+            if container.duration is not None and container.duration > 0:
+                return float(container.duration) / float(av.time_base)
+            v_stream = next((s for s in container.streams if s.type == "video"), None)
+            if (
+                v_stream is not None
+                and v_stream.duration is not None
+                and v_stream.time_base is not None
+            ):
+                dur = float(v_stream.duration * v_stream.time_base)
+                if dur > 0:
+                    return dur
+    except Exception:
+        pass
+
+    if ffmpeg:
+        try:
+            kwargs: dict = {
+                "capture_output": True,
+                "text": True,
+                "encoding": "utf-8",
+                "errors": "replace",
+            }
+            if sys.platform == "win32":
+                kwargs["creationflags"] = subprocess.CREATE_NO_WINDOW
+            proc = subprocess.run(
+                [ffmpeg, "-hide_banner", "-i", str(video_path)], **kwargs
+            )
+            match = re.search(
+                r"Duration:\s*(\d+):(\d{2}):(\d{2}(?:\.\d+)?)", proc.stderr or ""
+            )
+            if match:
+                return (
+                    int(match.group(1)) * 3600
+                    + int(match.group(2)) * 60
+                    + float(match.group(3))
+                )
+        except Exception:
+            pass
+
+    return 0.0
 
 
 def _join_tokens(tokens: list[dict]) -> str:
@@ -364,14 +449,23 @@ def _translate_sentences(
     p_start: float,
     p_end: float,
     label_prefix: str,
+    translator_cache: dict[tuple[str, str], object] | None = None,
 ) -> list[Sentence]:
     if src_code == tgt_code:
         progress_cb(p_end, f"{label_prefix} : même langue détectée, texte conservé…")
         return [Sentence(s.start, s.end, s.text) for s in sentences]
 
-    translator = ensure_argos_translation(
-        src_code, tgt_code, lambda msg: progress_cb(p_start, msg)
+    cache_key = (src_code, tgt_code)
+    translator = (
+        translator_cache.get(cache_key) if translator_cache is not None else None
     )
+    if translator is None:
+        translator = ensure_argos_translation(
+            src_code, tgt_code, lambda msg: progress_cb(p_start, msg)
+        )
+        if translator_cache is not None:
+            translator_cache[cache_key] = translator
+
     total = len(sentences)
     translated: list[Sentence] = []
     for idx, sent in enumerate(sentences, start=1):
@@ -658,7 +752,6 @@ def write_labyrinthe_ass(
         "OutlineColour, BackColour, Bold, Italic, Underline, StrikeOut, "
         "ScaleX, ScaleY, Spacing, Angle, BorderStyle, Outline, Shadow, "
         "Alignment, MarginL, MarginR, MarginV, Encoding",
-        # BorderStyle=3 : libass ajuste automatiquement la boîte beige au texte réel
         f"Style: LabBox,{LABYRINTHE_FONT_NAME},{base_fs},&H00{bg_bgr},&H00{bg_bgr},"
         f"&H00{bg_bgr},&H00{bg_bgr},0,0,0,0,100,100,0,0,3,{base_pad_y},0,5,0,0,0,1",
         f"Style: LabText,{LABYRINTHE_FONT_NAME},{base_fs},&H00{fg_bgr},&H00{fg_bgr},"
@@ -747,7 +840,6 @@ def write_classic_ass(
     play_x = max(320, int(video_w))
     play_y = max(240, int(video_h))
 
-    # Garde une taille équilibrée en portrait (480x854 -> ~23 px) comme en paysage (1920x1080 -> ~68 px)
     ref_h = min(play_y, int(round(play_x * 0.78)))
     base_fs = max(16, int(round(ref_h * (font_size_ref / 288.0))))
     margin_v = max(16, int(round(play_y * (20.0 / 288.0))))
@@ -937,8 +1029,6 @@ def get_video_dimensions(
             pass
 
     try:
-        import av
-
         with av.open(str(video_path)) as container:
             v_stream = next((s for s in container.streams if s.type == "video"), None)
             if v_stream is not None:
@@ -987,11 +1077,32 @@ def _run_ffmpeg(
             raise RuntimeError(f"Erreur FFmpeg :\n{tail}")
 
 
-def _safe_output_path(video_path: Path, suffix: str) -> Path:
-    candidate = video_path.with_name(f"{video_path.stem}{suffix}")
+def _safe_output_path(
+    video_path: Path, suffix: str, output_dir: Path | None = None
+) -> Path:
+    base_dir = output_dir.resolve() if output_dir is not None else video_path.parent
+    candidate = base_dir / f"{video_path.stem}{suffix}"
     if candidate.resolve() == video_path.resolve():
-        candidate = video_path.with_name(f"{video_path.stem}_sous-titres{suffix}")
+        candidate = base_dir / f"{video_path.stem}_sous-titres{suffix}"
     return candidate
+
+
+def expected_output_path(
+    video_path: Path,
+    target_label: str,
+    output_mode: str,
+    bilingual_fr_it: bool = False,
+    output_dir: Path | None = None,
+) -> Path:
+    """Calcule le chemin exact du fichier final produit pour un jeu de réglages."""
+    if bilingual_fr_it:
+        return _safe_output_path(video_path, ".fr-it.sous-titres.mp4", output_dir)
+    tgt_code = LANGUAGES[target_label][0]
+    if output_mode == "MKV activable":
+        return _safe_output_path(video_path, f".{tgt_code}.mkv", output_dir)
+    if output_mode == "MP4 incrusté":
+        return _safe_output_path(video_path, f".{tgt_code}.sous-titres.mp4", output_dir)
+    return _safe_output_path(video_path, f".{tgt_code}.srt", output_dir)
 
 
 def mux_softsub_mkv(
@@ -1046,7 +1157,6 @@ def burn_hardsub_mp4(
 ) -> None:
     with tempfile.TemporaryDirectory() as tmp:
         tmp_dir = Path(tmp)
-
         video_w, video_h = get_video_dimensions(video_path, ffmpeg)
 
         if subtitle_style == STYLE_LABYRINTHE:
@@ -1191,6 +1301,9 @@ def process_video(
     progress_cb: ProgressCallback,
     cancel_event: threading.Event | None = None,
     bilingual_fr_it: bool = False,
+    output_dir: Path | None = None,
+    whisper_model: WhisperModel | None = None,
+    translator_cache: dict[tuple[str, str], object] | None = None,
 ) -> ProcessResult:
     """Pipeline complet : transcription -> phrases -> traduction(s) -> .srt / MKV / MP4."""
     video_path = video_path.resolve()
@@ -1223,14 +1336,12 @@ def process_video(
     model_size = WHISPER_MODELS[quality_label]
 
     _check_cancel(cancel_event)
-    progress_cb(0.03, f"Chargement du modèle Whisper ({model_size})…")
-    cpu_threads = max(1, (os.cpu_count() or 4) - 1)
-    model = WhisperModel(
-        model_size,
-        device="cpu",
-        compute_type="int8",
-        cpu_threads=cpu_threads,
-    )
+    if whisper_model is None:
+        progress_cb(0.03, f"Chargement du modèle Whisper ({model_size})…")
+        model = load_whisper_model(model_size)
+    else:
+        model = whisper_model
+        progress_cb(0.05, f"Modèle Whisper ({model_size}) prêt…")
 
     _check_cancel(cancel_event)
     progress_cb(0.08, "Transcription audio en cours (mot par mot)…")
@@ -1294,6 +1405,7 @@ def process_video(
             p_start=0.52,
             p_end=0.71,
             label_prefix="Traduction FR (bas)",
+            translator_cache=translator_cache,
         )
         it_sentences = _translate_sentences(
             sentences=sentences,
@@ -1304,6 +1416,7 @@ def process_video(
             p_start=0.72,
             p_end=0.91,
             label_prefix="Traduction IT (haut)",
+            translator_cache=translator_cache,
         )
 
         _check_cancel(cancel_event)
@@ -1311,7 +1424,9 @@ def process_video(
         fr_entries = build_srt_entries(fr_sentences)
         it_entries = build_srt_entries(it_sentences)
 
-        final_path = _safe_output_path(video_path, ".fr-it.sous-titres.mp4")
+        if output_dir is not None:
+            output_dir.mkdir(parents=True, exist_ok=True)
+        final_path = _safe_output_path(video_path, ".fr-it.sous-titres.mp4", output_dir)
         progress_cb(
             0.94,
             "Incrustation FR (Labyrinthe, bas) + IT (Classique blanc, haut)…",
@@ -1338,7 +1453,7 @@ def process_video(
             bilingual=True,
         )
 
-    # Mode Normal (inchangé)
+    # Mode Normal
     progress_cb(0.56, "Reconstruction des phrases complètes…")
     sentences = reconstruct_sentences(words)
 
@@ -1351,18 +1466,22 @@ def process_video(
         p_start=0.60,
         p_end=0.90,
         label_prefix="Traduction phrase par phrase",
+        translator_cache=translator_cache,
     )
 
     _check_cancel(cancel_event)
     progress_cb(0.91, "Découpage lisible et écriture du fichier .srt…")
     entries = build_srt_entries(translated_sentences)
-    srt_path = _safe_output_path(video_path, f".{tgt_code}.srt")
+
+    if output_dir is not None:
+        output_dir.mkdir(parents=True, exist_ok=True)
+    srt_path = _safe_output_path(video_path, f".{tgt_code}.srt", output_dir)
     write_srt(entries, srt_path)
     final_path = srt_path
 
     if output_mode == "MKV activable" and ffmpeg:
         progress_cb(0.94, "Intégration de la piste sous-titres dans le MKV…")
-        final_path = _safe_output_path(video_path, f".{tgt_code}.mkv")
+        final_path = _safe_output_path(video_path, f".{tgt_code}.mkv", output_dir)
         mux_softsub_mkv(
             ffmpeg,
             video_path,
@@ -1377,7 +1496,9 @@ def process_video(
             0.94,
             f"Incrustation des sous-titres ({subtitle_style}) dans le MP4…",
         )
-        final_path = _safe_output_path(video_path, f".{tgt_code}.sous-titres.mp4")
+        final_path = _safe_output_path(
+            video_path, f".{tgt_code}.sous-titres.mp4", output_dir
+        )
         burn_hardsub_mp4(
             ffmpeg=ffmpeg,
             video_path=video_path,

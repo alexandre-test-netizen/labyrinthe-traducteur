@@ -23,6 +23,7 @@ import multiprocessing
 import queue
 import subprocess
 import threading
+import time
 import traceback
 from tkinter import filedialog, messagebox
 from urllib.parse import unquote, urlparse
@@ -43,11 +44,16 @@ from subtitle_engine import (
     LANGUAGES,
     STYLE_LABYRINTHE,
     SUBTITLE_STYLES,
+    VIDEO_EXTENSIONS,
     WHISPER_MODELS,
     CancelledError,
     ProcessResult,
+    expected_output_path,
     find_ffmpeg,
     find_font,
+    get_video_duration,
+    list_folder_videos,
+    load_whisper_model,
     process_video,
 )
 
@@ -62,9 +68,9 @@ if sys.platform == "win32":
         pass
 
 APP_TITLE = "Du Labyrinthe aux Hypothèses - Traducteur"
-VIDEO_EXTENSIONS = {".mp4", ".mkv", ".avi", ".mov", ".webm", ".wmv", ".m4v", ".flv"}
 MODE_NORMAL = "Normal"
 MODE_FR_IT = "FR / IT"
+BATCH_SUBDIR_NAME = "traduits"
 
 
 # Évite les plantages de stdout/stderr avec PyInstaller --windowed
@@ -131,6 +137,24 @@ def _find_icon_file(filename: str = "icon.ico") -> Path | None:
     return None
 
 
+def _short_name(name: str, max_len: int = 50) -> str:
+    if len(name) <= max_len:
+        return name
+    half = (max_len - 1) // 2
+    return name[:half] + "…" + name[-(max_len - half - 1) :]
+
+
+def _format_eta(seconds: float) -> str:
+    secs = max(0, int(round(seconds)))
+    if secs < 60:
+        return f"{secs} s"
+    mins, rem_s = divmod(secs, 60)
+    if mins < 60:
+        return f"{mins} min {rem_s:02d} s" if rem_s else f"{mins} min"
+    hrs, rem_m = divmod(mins, 60)
+    return f"{hrs} h {rem_m:02d} min"
+
+
 if _DND_IMPORTED and TkinterDnD is not None:
 
     class _AppBase(ctk.CTk, TkinterDnD.DnDWrapper):
@@ -147,7 +171,6 @@ class SubtitleTranslatorApp(_AppBase):
         super().__init__()
         self._apply_window_icon()
         if sys.platform == "win32":
-            # CustomTkinter réapplique parfois son icône par défaut ~200 ms après le démarrage
             self.after(250, self._apply_window_icon)
 
         self._dnd_enabled = False
@@ -163,19 +186,27 @@ class SubtitleTranslatorApp(_AppBase):
         ctk.set_default_color_theme("blue")
 
         self.title(APP_TITLE)
-        self.geometry("690x615")
-        self.minsize(640, 585)
+        self.geometry("720x725")
+        self.minsize(660, 685)
 
         self.video_path: Path | None = None
+        self.folder_path: Path | None = None
+        self.folder_videos: list[Path] = []
+        self.folder_excluded_count: int = 0
+
         self.last_output: Path | None = None
         self.msg_queue: queue.Queue = queue.Queue()
         self.cancel_event = threading.Event()
+        self.graceful_stop_event = threading.Event()
         self.is_running = False
+        self._is_batch_running = False
         self._saved_normal_settings: tuple[str, str, str] | None = None
 
         self._build_ui()
         self._register_window_drop_zone()
         self._apply_mode_ui_state()
+        self._apply_batch_options_state()
+        self._refresh_primary_btn_label()
         self.after(100, self._poll_queue)
         if len(sys.argv) > 1:
             candidate = Path(sys.argv[1])
@@ -210,7 +241,7 @@ class SubtitleTranslatorApp(_AppBase):
 
     def _build_ui(self) -> None:
         container = ctk.CTkFrame(self, fg_color="transparent")
-        container.pack(fill="both", expand=True, padx=24, pady=20)
+        container.pack(fill="both", expand=True, padx=24, pady=18)
 
         # En-tête
         ctk.CTkLabel(
@@ -223,9 +254,9 @@ class SubtitleTranslatorApp(_AppBase):
             text="Traducteur de sous-titres phrase par phrase (100 % hors-ligne après le 1er téléchargement)",
             font=ctk.CTkFont(size=12),
             text_color=("gray35", "gray70"),
-        ).pack(anchor="w", pady=(2, 18))
+        ).pack(anchor="w", pady=(2, 14))
 
-        # Clic 1 / Glisser-déposer : choix de la vidéo
+        # Clic 1 : choix d'une vidéo OU d'un dossier entier
         self._default_drop_border = ("gray65", "gray38")
         self.file_row = ctk.CTkFrame(
             container,
@@ -233,34 +264,48 @@ class SubtitleTranslatorApp(_AppBase):
             border_color=self._default_drop_border,
             corner_radius=10,
         )
-        self.file_row.pack(fill="x", pady=(0, 14))
+        self.file_row.pack(fill="x", pady=(0, 8))
         self._default_drop_fg = self.file_row.cget("fg_color")
 
         file_inner = ctk.CTkFrame(self.file_row, fg_color="transparent")
-        file_inner.pack(fill="x", padx=12, pady=12)
+        file_inner.pack(fill="x", padx=12, pady=10)
+
+        btn_col = ctk.CTkFrame(file_inner, fg_color="transparent")
+        btn_col.pack(side="left")
 
         self.pick_btn = ctk.CTkButton(
-            file_inner,
+            btn_col,
             text="1. Choisir une vidéo…",
             width=185,
-            height=38,
+            height=34,
             command=self._choose_video,
         )
-        self.pick_btn.pack(side="left")
+        self.pick_btn.pack(fill="x", pady=(0, 6))
+
+        self.pick_folder_btn = ctk.CTkButton(
+            btn_col,
+            text="Choisir un dossier…",
+            width=185,
+            height=34,
+            fg_color=("gray55", "gray32"),
+            hover_color=("gray45", "gray25"),
+            command=self._choose_folder,
+        )
+        self.pick_folder_btn.pack(fill="x")
 
         file_text_box = ctk.CTkFrame(file_inner, fg_color="transparent")
         file_text_box.pack(side="left", fill="x", expand=True, padx=(14, 4))
 
         self.file_label = ctk.CTkLabel(
             file_text_box,
-            text="Aucune vidéo sélectionnée",
+            text="Aucune vidéo ni dossier sélectionné",
             anchor="w",
             text_color=("gray25", "gray80"),
         )
         self.file_label.pack(fill="x")
 
         hint_text = (
-            "Ou glissez-déposez une vidéo n'importe où dans la fenêtre"
+            "Ou glissez-déposez une vidéo dans la fenêtre — pour un lot, cliquez sur « Choisir un dossier… »"
             if self._dnd_enabled
             else "Formats acceptés : mp4, mkv, webm, mov, avi…"
         )
@@ -268,14 +313,38 @@ class SubtitleTranslatorApp(_AppBase):
             file_text_box,
             text=hint_text,
             anchor="w",
+            wraplength=420,
+            justify="left",
             font=ctk.CTkFont(size=11),
             text_color=("gray45", "gray60"),
         )
-        self.drop_hint_label.pack(fill="x")
+        self.drop_hint_label.pack(fill="x", pady=(2, 0))
+
+        # Options de lot (actives uniquement quand un dossier est sélectionné)
+        batch_opts_row = ctk.CTkFrame(container, fg_color="transparent")
+        batch_opts_row.pack(fill="x", pady=(0, 12))
+
+        self.subdir_var = ctk.BooleanVar(value=True)
+        self.subdir_chk = ctk.CTkCheckBox(
+            batch_opts_row,
+            text=f"Ranger les sorties dans « {BATCH_SUBDIR_NAME}/ »",
+            variable=self.subdir_var,
+            font=ctk.CTkFont(size=12),
+        )
+        self.subdir_chk.pack(side="left", padx=(2, 20))
+
+        self.skip_existing_var = ctk.BooleanVar(value=True)
+        self.skip_existing_chk = ctk.CTkCheckBox(
+            batch_opts_row,
+            text="Ignorer les vidéos déjà traduites",
+            variable=self.skip_existing_var,
+            font=ctk.CTkFont(size=12),
+        )
+        self.skip_existing_chk.pack(side="left")
 
         # Langues & qualité Whisper
         opts_frame = ctk.CTkFrame(container)
-        opts_frame.pack(fill="x", pady=(0, 14))
+        opts_frame.pack(fill="x", pady=(0, 12))
         opts_frame.grid_columnconfigure((0, 1, 2), weight=1, uniform="col")
 
         ctk.CTkLabel(opts_frame, text="Langue audio").grid(
@@ -313,10 +382,10 @@ class SubtitleTranslatorApp(_AppBase):
 
         # Mode bilingue + Format de sortie + style d'incrustation
         out_frame = ctk.CTkFrame(container)
-        out_frame.pack(fill="x", pady=(0, 18))
+        out_frame.pack(fill="x", pady=(0, 14))
 
         bilingual_row = ctk.CTkFrame(out_frame, fg_color="transparent")
-        bilingual_row.pack(fill="x", padx=12, pady=(12, 4))
+        bilingual_row.pack(fill="x", padx=12, pady=(10, 4))
         ctk.CTkLabel(bilingual_row, text="Mode").pack(side="left")
 
         self.bilingual_mode_var = ctk.StringVar(value=MODE_FR_IT)
@@ -352,7 +421,7 @@ class SubtitleTranslatorApp(_AppBase):
         self.mode_seg.pack(side="right")
 
         style_row = ctk.CTkFrame(out_frame, fg_color="transparent")
-        style_row.pack(fill="x", padx=12, pady=(0, 12))
+        style_row.pack(fill="x", padx=12, pady=(0, 10))
         self.style_label = ctk.CTkLabel(style_row, text="Style (MP4 incrusté)")
         self.style_label.pack(side="left")
 
@@ -365,9 +434,22 @@ class SubtitleTranslatorApp(_AppBase):
         )
         self.style_menu.pack(side="right")
 
-        # Bouton principal (devient "Annuler" pendant l'exécution)
+        # Barre de boutons d'action (accueil : 1 bouton ; lot actif : arrêt propre + annulation immédiate)
+        self.action_row = ctk.CTkFrame(container, fg_color="transparent")
+        self.action_row.pack(fill="x", pady=(0, 12))
+
+        self.graceful_stop_btn = ctk.CTkButton(
+            self.action_row,
+            text="Finir en cours puis arrêter",
+            height=46,
+            font=ctk.CTkFont(size=14, weight="bold"),
+            fg_color=("#b9770e", "#d68910"),
+            hover_color=("#9a620b", "#b7770d"),
+            command=self._on_graceful_stop_click,
+        )
+
         self.run_btn = ctk.CTkButton(
-            container,
+            self.action_row,
             text="Traduire les sous-titres",
             height=46,
             font=ctk.CTkFont(size=15, weight="bold"),
@@ -375,22 +457,42 @@ class SubtitleTranslatorApp(_AppBase):
             hover_color=("#186f3c", "#1d8348"),
             command=self._on_primary_click,
         )
-        self.run_btn.pack(fill="x", pady=(0, 14))
+        self.run_btn.pack(side="left", fill="x", expand=True)
 
-        # Progression & statut
-        self.progress = ctk.CTkProgressBar(container, height=12)
+        # Progression fichier en cours
+        self.progress = ctk.CTkProgressBar(container, height=11)
         self.progress.set(0.0)
-        self.progress.pack(fill="x", pady=(0, 6))
+        self.progress.pack(fill="x", pady=(0, 4))
 
         self.status_label = ctk.CTkLabel(
             container,
             text="Prêt.",
             anchor="w",
-            wraplength=630,
+            wraplength=660,
             justify="left",
             text_color=("gray25", "gray80"),
         )
-        self.status_label.pack(fill="x", pady=(0, 10))
+        self.status_label.pack(fill="x", pady=(0, 8))
+
+        # Progression globale du lot + estimation du temps restant
+        self.batch_progress = ctk.CTkProgressBar(
+            container,
+            height=11,
+            progress_color=("#1f8b4c", "#2ecc71"),
+        )
+        self.batch_progress.set(0.0)
+        self.batch_progress.pack(fill="x", pady=(0, 4))
+
+        self.batch_status_label = ctk.CTkLabel(
+            container,
+            text="Lot : mode vidéo unique",
+            anchor="w",
+            wraplength=660,
+            justify="left",
+            font=ctk.CTkFont(size=12),
+            text_color=("gray45", "gray60"),
+        )
+        self.batch_status_label.pack(fill="x", pady=(0, 10))
 
         # Ouvrir le dossier du fichier produit
         self.open_btn = ctk.CTkButton(
@@ -480,7 +582,8 @@ class SubtitleTranslatorApp(_AppBase):
             self.status_label.configure(
                 text=(
                     "Fichier non pris en charge : déposez une vidéo "
-                    "(.mp4, .mkv, .webm, .mov, .avi, .m4v, .flv, .wmv)."
+                    "(.mp4, .mkv, .webm, .mov, .avi, .m4v, .flv, .wmv) "
+                    "ou utilisez « Choisir un dossier… »."
                 )
             )
         return getattr(event, "action", None)
@@ -538,6 +641,37 @@ class SubtitleTranslatorApp(_AppBase):
             self.style_menu.configure(state="disabled")
             self.style_label.configure(text_color=("gray55", "gray45"))
 
+    def _apply_batch_options_state(self) -> None:
+        is_folder = self.folder_path is not None
+        state = "normal" if (is_folder and not self.is_running) else "disabled"
+        self.subdir_chk.configure(state=state)
+        self.skip_existing_chk.configure(state=state)
+        if not self.is_running and not is_folder:
+            self.batch_progress.set(0.0)
+            self.batch_status_label.configure(
+                text="Lot : mode vidéo unique",
+                text_color=("gray45", "gray60"),
+            )
+
+    def _refresh_primary_btn_label(self) -> None:
+        if self.is_running:
+            return
+        if self.folder_path is not None:
+            n = len(self.folder_videos)
+            label = (
+                f"Traduire le dossier ({n} vidéo{'s' if n > 1 else ''})"
+                if n > 0
+                else "Traduire le dossier"
+            )
+        else:
+            label = "Traduire les sous-titres"
+        self.run_btn.configure(
+            state="normal",
+            text=label,
+            fg_color=("#1f8b4c", "#239b56"),
+            hover_color=("#186f3c", "#1d8348"),
+        )
+
     def _choose_video(self) -> None:
         path_str = filedialog.askopenfilename(
             title="Choisir une vidéo",
@@ -554,26 +688,88 @@ class SubtitleTranslatorApp(_AppBase):
         )
 
     def _preload_video(self, path: Path, status_text: str | None = None) -> None:
+        self.folder_path = None
+        self.folder_videos = []
+        self.folder_excluded_count = 0
         self.video_path = path.resolve()
-        name = self.video_path.name
-        if len(name) > 52:
-            name = name[:26] + "…" + name[-22:]
-        self.file_label.configure(text=name, text_color=("gray10", "gray95"))
+
+        self.file_label.configure(
+            text=_short_name(self.video_path.name, 52),
+            text_color=("gray10", "gray95"),
+        )
         if self._dnd_enabled:
             self.drop_hint_label.configure(
-                text="Glissez-déposez une autre vidéo pour remplacer"
+                text="Glissez-déposez une autre vidéo pour remplacer, ou choisissez un dossier"
             )
         self.status_label.configure(
             text=status_text
             or "Vidéo chargée depuis le Téléchargeur. Cliquez sur « Traduire les sous-titres »."
         )
+        self.open_btn.configure(text="Ouvrir le dossier du fichier")
+        self._apply_batch_options_state()
+        self._refresh_primary_btn_label()
 
-    def _set_controls_state(self, running: bool) -> None:
+    def _choose_folder(self) -> None:
+        path_str = filedialog.askdirectory(
+            title="Choisir un dossier contenant des vidéos"
+        )
+        if not path_str:
+            return
+        folder = Path(path_str).resolve()
+        videos, excluded = list_folder_videos(folder)
+
+        self.video_path = None
+        self.folder_path = folder
+        self.folder_videos = videos
+        self.folder_excluded_count = excluded
+
+        suffix_excl = (
+            f" ({excluded} sortie{'s' if excluded > 1 else ''} exclue{'s' if excluded > 1 else ''})"
+            if excluded > 0
+            else ""
+        )
+        self.file_label.configure(
+            text=f"Dossier : {_short_name(folder.name, 38)} — {len(videos)} vidéo(s){suffix_excl}",
+            text_color=("gray10", "gray95") if videos else ("#b03a2e", "#ec7063"),
+        )
+        self.drop_hint_label.configure(
+            text=f"Chemin : {_short_name(str(folder), 64)} (premier niveau uniquement)"
+        )
+        self.progress.set(0.0)
+        self.batch_progress.set(0.0)
+
+        if videos:
+            self.status_label.configure(
+                text="Dossier prêt. Vérifiez les options puis lancez la traduction du lot."
+            )
+            self.batch_status_label.configure(
+                text=f"Lot : {len(videos)} vidéo(s) en attente.",
+                text_color=("gray25", "gray80"),
+            )
+        else:
+            self.status_label.configure(
+                text="Aucune vidéo source trouvée au premier niveau de ce dossier."
+            )
+            self.batch_status_label.configure(
+                text="Lot : 0 vidéo à traiter.",
+                text_color=("gray45", "gray60"),
+            )
+
+        self.open_btn.configure(text="Ouvrir le dossier de sortie")
+        self._apply_batch_options_state()
+        self._refresh_primary_btn_label()
+
+    def _set_controls_state(self, running: bool, is_batch: bool = False) -> None:
         state = "disabled" if running else "normal"
         self.pick_btn.configure(state=state)
+        self.pick_folder_btn.configure(state=state)
         self.src_menu.configure(state=state)
         self.qual_menu.configure(state=state)
         self.bilingual_seg.configure(state=state)
+
+        self.graceful_stop_btn.pack_forget()
+        self.run_btn.pack_forget()
+
         if running:
             self._reset_drop_zone_style()
             self.tgt_menu.configure(state="disabled")
@@ -582,39 +778,66 @@ class SubtitleTranslatorApp(_AppBase):
             self.mode_label.configure(text_color=("gray55", "gray45"))
             self.style_menu.configure(state="disabled")
             self.style_label.configure(text_color=("gray55", "gray45"))
-            self.run_btn.configure(
-                state="normal",
-                text="Annuler le traitement",
-                fg_color=("#b03a2e", "#c0392b"),
-                hover_color=("#922b21", "#a93226"),
-            )
+            self.subdir_chk.configure(state="disabled")
+            self.skip_existing_chk.configure(state="disabled")
+
+            if is_batch:
+                self.graceful_stop_btn.configure(
+                    state="normal",
+                    text="Finir en cours puis arrêter",
+                )
+                self.graceful_stop_btn.pack(
+                    side="left", fill="x", expand=True, padx=(0, 8)
+                )
+                self.run_btn.configure(
+                    state="normal",
+                    text="Annuler immédiatement",
+                    fg_color=("#b03a2e", "#c0392b"),
+                    hover_color=("#922b21", "#a93226"),
+                )
+                self.run_btn.pack(side="left", fill="x", expand=True)
+            else:
+                self.run_btn.configure(
+                    state="normal",
+                    text="Annuler le traitement",
+                    fg_color=("#b03a2e", "#c0392b"),
+                    hover_color=("#922b21", "#a93226"),
+                )
+                self.run_btn.pack(side="left", fill="x", expand=True)
         else:
-            self.run_btn.configure(
-                state="normal",
-                text="Traduire les sous-titres",
-                fg_color=("#1f8b4c", "#239b56"),
-                hover_color=("#186f3c", "#1d8348"),
-            )
+            self.run_btn.pack(side="left", fill="x", expand=True)
             self._apply_mode_ui_state()
+            self._apply_batch_options_state()
+            self._refresh_primary_btn_label()
+
+    def _on_graceful_stop_click(self) -> None:
+        if not self.is_running or not self._is_batch_running:
+            return
+        self.graceful_stop_event.set()
+        self.graceful_stop_btn.configure(
+            state="disabled",
+            text="Arrêt après cette vidéo…",
+        )
+        self.batch_status_label.configure(
+            text="Arrêt propre demandé : fin de la vidéo en cours avant de stopper le lot."
+        )
 
     def _on_primary_click(self) -> None:
         if self.is_running:
             self.cancel_event.set()
+            self.graceful_stop_event.set()
             self.run_btn.configure(state="disabled", text="Annulation en cours…")
+            if self._is_batch_running:
+                self.graceful_stop_btn.configure(state="disabled")
             self.status_label.configure(text="Annulation demandée, patientez…")
             return
-        self._start_translation()
 
-    def _start_translation(self) -> None:
-        if not self.video_path:
-            messagebox.showwarning("Aucune vidéo", "Sélectionnez d'abord une vidéo.")
-            return
+        if self.folder_path is not None:
+            self._start_batch()
+        else:
+            self._start_translation()
 
-        is_bilingual = self.bilingual_mode_var.get() == MODE_FR_IT
-        mode = "MP4 incrusté" if is_bilingual else self.mode_var.get()
-        style = STYLE_LABYRINTHE if is_bilingual else self.style_var.get()
-        target = "Français" if is_bilingual else self.tgt_var.get()
-
+    def _validate_prerequisites(self, mode: str, style: str) -> bool:
         if mode in ("MKV activable", "MP4 incrusté") and not find_ffmpeg():
             messagebox.showerror(
                 "FFmpeg manquant",
@@ -622,7 +845,7 @@ class SubtitleTranslatorApp(_AppBase):
                 "(ou dans le PATH système).\n\n"
                 "Utilisez « Fichier .srt » si vous ne voulez pas installer FFmpeg.",
             )
-            return
+            return False
 
         if mode == "MP4 incrusté" and style == STYLE_LABYRINTHE:
             if find_font(LABYRINTHE_FONT_FILE) is None:
@@ -631,18 +854,15 @@ class SubtitleTranslatorApp(_AppBase):
                     f"Le fichier fonts/{LABYRINTHE_FONT_FILE} est introuvable.\n\n"
                     "Placez-le dans le dossier fonts/ ou choisissez « Classique blanc ».",
                 )
-                return
+                return False
+        return True
 
-        self.is_running = True
-        self.cancel_event.clear()
-        self.last_output = None
-        self.open_btn.configure(state="disabled")
-        self._set_controls_state(running=True)
-        self.progress.set(0.01)
-        self.status_label.configure(text="Démarrage…")
-
-        args = (
-            self.video_path,
+    def _current_run_params(self) -> tuple[str, str, str, str, str, bool]:
+        is_bilingual = self.bilingual_mode_var.get() == MODE_FR_IT
+        mode = "MP4 incrusté" if is_bilingual else self.mode_var.get()
+        style = STYLE_LABYRINTHE if is_bilingual else self.style_var.get()
+        target = "Français" if is_bilingual else self.tgt_var.get()
+        return (
             self.src_var.get(),
             target,
             self.qual_var.get(),
@@ -650,10 +870,112 @@ class SubtitleTranslatorApp(_AppBase):
             style,
             is_bilingual,
         )
-        thread = threading.Thread(target=self._worker, args=args, daemon=True)
+
+    def _start_translation(self) -> None:
+        if not self.video_path:
+            messagebox.showwarning(
+                "Aucune sélection",
+                "Sélectionnez d'abord une vidéo ou un dossier.",
+            )
+            return
+
+        src_label, target, qual_label, mode, style, is_bilingual = (
+            self._current_run_params()
+        )
+        if not self._validate_prerequisites(mode, style):
+            return
+
+        self.is_running = True
+        self._is_batch_running = False
+        self.cancel_event.clear()
+        self.graceful_stop_event.clear()
+        self.last_output = None
+        self.open_btn.configure(state="disabled")
+        self._set_controls_state(running=True, is_batch=False)
+        self.progress.set(0.01)
+        self.batch_progress.set(0.0)
+        self.status_label.configure(text="Démarrage…")
+        self.batch_status_label.configure(
+            text="Lot : mode vidéo unique",
+            text_color=("gray45", "gray60"),
+        )
+
+        thread = threading.Thread(
+            target=self._worker_single,
+            args=(
+                self.video_path,
+                src_label,
+                target,
+                qual_label,
+                mode,
+                style,
+                is_bilingual,
+            ),
+            daemon=True,
+        )
         thread.start()
 
-    def _worker(
+    def _start_batch(self) -> None:
+        if self.folder_path is None:
+            return
+        videos, excluded = list_folder_videos(self.folder_path)
+        self.folder_videos = videos
+        self.folder_excluded_count = excluded
+        if not videos:
+            messagebox.showwarning(
+                "Dossier vide",
+                "Aucune vidéo source à traduire au premier niveau de ce dossier.",
+            )
+            self._refresh_primary_btn_label()
+            return
+
+        src_label, target, qual_label, mode, style, is_bilingual = (
+            self._current_run_params()
+        )
+        if not self._validate_prerequisites(mode, style):
+            return
+
+        output_dir = (
+            self.folder_path / BATCH_SUBDIR_NAME
+            if self.subdir_var.get()
+            else self.folder_path
+        )
+        skip_existing = bool(self.skip_existing_var.get())
+
+        self.is_running = True
+        self._is_batch_running = True
+        self.cancel_event.clear()
+        self.graceful_stop_event.clear()
+        self.last_output = None
+        self.open_btn.configure(state="disabled")
+        self._set_controls_state(running=True, is_batch=True)
+        self.progress.set(0.01)
+        self.batch_progress.set(0.0)
+        self.status_label.configure(text="Préparation du lot…")
+        self.batch_status_label.configure(
+            text=f"Lot : analyse de {len(videos)} vidéo(s)…",
+            text_color=("gray25", "gray80"),
+        )
+
+        thread = threading.Thread(
+            target=self._worker_batch,
+            args=(
+                self.folder_path,
+                videos,
+                output_dir,
+                skip_existing,
+                src_label,
+                target,
+                qual_label,
+                mode,
+                style,
+                is_bilingual,
+            ),
+            daemon=True,
+        )
+        thread.start()
+
+    def _worker_single(
         self,
         video_path: Path,
         src_label: str,
@@ -684,21 +1006,309 @@ class SubtitleTranslatorApp(_AppBase):
             log_error("Erreur traitement vidéo", traceback.format_exc())
             self.msg_queue.put(("error", str(exc)))
 
+    def _worker_batch(
+        self,
+        folder_path: Path,
+        videos: list[Path],
+        output_dir: Path,
+        skip_existing: bool,
+        src_label: str,
+        tgt_label: str,
+        qual_label: str,
+        mode: str,
+        style: str,
+        bilingual_fr_it: bool,
+    ) -> None:
+        succeeded: list[ProcessResult] = []
+        skipped: list[Path] = []
+        failed: list[tuple[str, str]] = []
+        cancelled_immediate = False
+        stopped_gracefully = False
+        handled_count = 0
+
+        todo: list[Path] = []
+        for vp in videos:
+            out_path = expected_output_path(
+                video_path=vp,
+                target_label=tgt_label,
+                output_mode=mode,
+                bilingual_fr_it=bilingual_fr_it,
+                output_dir=output_dir,
+            )
+            if skip_existing and out_path.is_file() and out_path.stat().st_size > 0:
+                skipped.append(vp)
+            else:
+                todo.append(vp)
+
+        if not todo:
+            self.msg_queue.put(
+                (
+                    "batch_done",
+                    {
+                        "succeeded": succeeded,
+                        "skipped": skipped,
+                        "failed": failed,
+                        "not_processed": 0,
+                        "cancelled_immediate": False,
+                        "stopped_gracefully": False,
+                        "output_dir": output_dir,
+                        "folder_path": folder_path,
+                        "total_candidates": len(videos),
+                    },
+                )
+            )
+            return
+
+        ffmpeg = find_ffmpeg()
+        durations: dict[Path, float] = {}
+        for vp in todo:
+            if self.cancel_event.is_set():
+                cancelled_immediate = True
+                break
+            durations[vp] = get_video_duration(vp, ffmpeg)
+
+        if cancelled_immediate:
+            self.msg_queue.put(
+                (
+                    "batch_done",
+                    {
+                        "succeeded": succeeded,
+                        "skipped": skipped,
+                        "failed": failed,
+                        "not_processed": len(todo),
+                        "cancelled_immediate": True,
+                        "stopped_gracefully": False,
+                        "output_dir": output_dir,
+                        "folder_path": folder_path,
+                        "total_candidates": len(videos),
+                    },
+                )
+            )
+            return
+
+        model_size = WHISPER_MODELS[qual_label]
+        skip_note = f" · {len(skipped)} ignorée(s)" if skipped else ""
+        self.msg_queue.put(
+            (
+                "batch_progress",
+                0.02,
+                f"Chargement unique du modèle Whisper ({model_size})…",
+                0.0,
+                f"Lot : 0 / {len(todo)} à traiter{skip_note} · Estimation en cours…",
+            )
+        )
+
+        try:
+            whisper_model = load_whisper_model(model_size)
+        except Exception as exc:
+            log_error("Erreur chargement modèle Whisper (lot)", traceback.format_exc())
+            self.msg_queue.put(("error", f"Impossible de charger Whisper : {exc}"))
+            return
+
+        if self.cancel_event.is_set():
+            self.msg_queue.put(
+                (
+                    "batch_done",
+                    {
+                        "succeeded": succeeded,
+                        "skipped": skipped,
+                        "failed": failed,
+                        "not_processed": len(todo),
+                        "cancelled_immediate": True,
+                        "stopped_gracefully": False,
+                        "output_dir": output_dir,
+                        "folder_path": folder_path,
+                        "total_candidates": len(videos),
+                    },
+                )
+            )
+            return
+
+        if self.graceful_stop_event.is_set():
+            self.msg_queue.put(
+                (
+                    "batch_done",
+                    {
+                        "succeeded": succeeded,
+                        "skipped": skipped,
+                        "failed": failed,
+                        "not_processed": len(todo),
+                        "cancelled_immediate": False,
+                        "stopped_gracefully": True,
+                        "output_dir": output_dir,
+                        "folder_path": folder_path,
+                        "total_candidates": len(videos),
+                    },
+                )
+            )
+            return
+
+        translator_cache: dict[tuple[str, str], object] = {}
+        total_todo = len(todo)
+        total_todo_dur = sum(durations.values())
+        use_dur_weights = (
+            all(d > 0.5 for d in durations.values()) and total_todo_dur > 0
+        )
+
+        completed_weight = 0.0
+        done_dur = 0.0
+        done_dur_time = 0.0
+        done_all_time = 0.0
+        done_all_count = 0
+
+        for idx, vp in enumerate(todo, start=1):
+            if self.cancel_event.is_set():
+                cancelled_immediate = True
+                break
+            if self.graceful_stop_event.is_set():
+                stopped_gracefully = True
+                break
+
+            cur_dur = durations.get(vp, 0.0)
+            cur_start = time.monotonic()
+            rem_durs = sum(durations.get(p, 0.0) for p in todo[idx:])
+            rem_count = total_todo - idx
+
+            if use_dur_weights:
+                base_frac = completed_weight / total_todo_dur
+                cur_share = cur_dur / total_todo_dur
+            else:
+                base_frac = (idx - 1) / total_todo
+                cur_share = 1.0 / total_todo
+
+            def _make_cb(
+                _idx: int = idx,
+                _name: str = vp.name,
+                _cur_dur: float = cur_dur,
+                _cur_start: float = cur_start,
+                _base_frac: float = base_frac,
+                _cur_share: float = cur_share,
+                _rem_durs: float = rem_durs,
+                _rem_count: int = rem_count,
+            ):
+                def _cb(frac: float, label: str) -> None:
+                    clamped = max(0.0, min(1.0, frac))
+                    b_frac = min(1.0, _base_frac + clamped * _cur_share)
+                    elapsed_cur = max(0.0, time.monotonic() - _cur_start)
+
+                    eta_sec: float | None = None
+                    if done_dur > 0.0 and done_dur_time > 0.0 and _cur_dur > 0.0:
+                        rate = done_dur_time / done_dur
+                        est_cur_rem = max(0.0, _cur_dur * (1.0 - clamped) * rate)
+                        if clamped >= 0.20 and elapsed_cur >= 4.0:
+                            live_cur_rem = max(
+                                0.0, (elapsed_cur / clamped) - elapsed_cur
+                            )
+                            est_cur_rem = 0.5 * est_cur_rem + 0.5 * live_cur_rem
+                        eta_sec = est_cur_rem + _rem_durs * rate
+                    elif done_all_count > 0 and done_all_time > 0.0:
+                        avg_file = done_all_time / done_all_count
+                        est_cur_rem = max(0.0, avg_file * (1.0 - clamped))
+                        eta_sec = est_cur_rem + _rem_count * avg_file
+                    elif clamped >= 0.12 and elapsed_cur >= 4.0:
+                        est_cur_total = elapsed_cur / clamped
+                        est_cur_rem = max(0.0, est_cur_total - elapsed_cur)
+                        if use_dur_weights and _cur_dur > 0.0:
+                            eta_sec = est_cur_rem + _rem_durs * (
+                                est_cur_total / _cur_dur
+                            )
+                        else:
+                            eta_sec = est_cur_rem + _rem_count * est_cur_total
+
+                    eta_txt = (
+                        f"Restant env. {_format_eta(eta_sec)}"
+                        if eta_sec is not None
+                        else "Estimation en cours…"
+                    )
+                    batch_msg = f"Lot : {_idx} / {total_todo} ({int(b_frac * 100)} %) · {eta_txt}{skip_note}"
+                    self.msg_queue.put(
+                        (
+                            "batch_progress",
+                            clamped,
+                            f"[{_idx}/{total_todo}] {_short_name(_name, 36)} — {label}",
+                            b_frac,
+                            batch_msg,
+                        )
+                    )
+
+                return _cb
+
+            try:
+                result = process_video(
+                    video_path=vp,
+                    source_label=src_label,
+                    target_label=tgt_label,
+                    quality_label=qual_label,
+                    output_mode=mode,
+                    subtitle_style=style,
+                    progress_cb=_make_cb(),
+                    cancel_event=self.cancel_event,
+                    bilingual_fr_it=bilingual_fr_it,
+                    output_dir=output_dir,
+                    whisper_model=whisper_model,
+                    translator_cache=translator_cache,
+                )
+                elapsed_this = max(0.01, time.monotonic() - cur_start)
+                succeeded.append(result)
+                done_all_time += elapsed_this
+                done_all_count += 1
+                if cur_dur > 0.0:
+                    done_dur += cur_dur
+                    done_dur_time += elapsed_this
+                completed_weight += cur_dur if use_dur_weights else 1.0
+                handled_count += 1
+            except CancelledError:
+                cancelled_immediate = True
+                break
+            except Exception as exc:
+                log_error(f"Erreur lot ({vp.name})", traceback.format_exc())
+                failed.append((vp.name, str(exc)))
+                completed_weight += cur_dur if use_dur_weights else 1.0
+                handled_count += 1
+
+            if self.graceful_stop_event.is_set():
+                stopped_gracefully = True
+                break
+
+        not_processed = max(0, total_todo - handled_count)
+        self.msg_queue.put(
+            (
+                "batch_done",
+                {
+                    "succeeded": succeeded,
+                    "skipped": skipped,
+                    "failed": failed,
+                    "not_processed": not_processed,
+                    "cancelled_immediate": cancelled_immediate,
+                    "stopped_gracefully": stopped_gracefully,
+                    "output_dir": output_dir,
+                    "folder_path": folder_path,
+                    "total_candidates": len(videos),
+                },
+            )
+        )
+
     def _poll_queue(self) -> None:
+        latest_progress = None
+        latest_batch_progress = None
         try:
             while True:
                 item = self.msg_queue.get_nowait()
                 kind = item[0]
                 if kind == "progress":
-                    _, frac, msg = item
-                    self.progress.set(frac)
-                    self.status_label.configure(text=msg)
+                    latest_progress = item
+                elif kind == "batch_progress":
+                    latest_batch_progress = item
                 elif kind == "done":
+                    latest_progress = None
                     result: ProcessResult = item[1]
                     self.is_running = False
+                    self._is_batch_running = False
                     self.last_output = result.final_path
                     self._set_controls_state(running=False)
-                    self.open_btn.configure(state="normal")
+                    self.open_btn.configure(
+                        state="normal", text="Ouvrir le dossier du fichier"
+                    )
                     self.progress.set(1.0)
                     if result.bilingual:
                         self.status_label.configure(
@@ -717,16 +1327,26 @@ class SubtitleTranslatorApp(_AppBase):
                                 f"Fichier : {result.final_path.name}"
                             )
                         )
+                elif kind == "batch_done":
+                    latest_batch_progress = None
+                    latest_progress = None
+                    self._handle_batch_done(item[1])
                 elif kind == "cancelled":
+                    latest_progress = None
                     self.is_running = False
+                    self._is_batch_running = False
                     self._set_controls_state(running=False)
                     self.progress.set(0.0)
                     self.status_label.configure(text="Traitement annulé.")
                 elif kind == "error":
+                    latest_progress = None
+                    latest_batch_progress = None
                     err_msg = item[1]
                     self.is_running = False
+                    self._is_batch_running = False
                     self._set_controls_state(running=False)
                     self.progress.set(0.0)
+                    self.batch_progress.set(0.0)
                     self.status_label.configure(
                         text=f"Erreur : {err_msg} (détail dans erreur.log)"
                     )
@@ -735,16 +1355,113 @@ class SubtitleTranslatorApp(_AppBase):
                     )
         except queue.Empty:
             pass
-        finally:
-            self.after(100, self._poll_queue)
+
+        if latest_progress is not None:
+            _, frac, msg = latest_progress
+            self.progress.set(frac)
+            self.status_label.configure(text=msg)
+
+        if latest_batch_progress is not None:
+            _, f_frac, f_msg, b_frac, b_msg = latest_batch_progress
+            self.progress.set(f_frac)
+            self.status_label.configure(text=f_msg)
+            self.batch_progress.set(b_frac)
+            self.batch_status_label.configure(
+                text=b_msg, text_color=("gray25", "gray80")
+            )
+
+        self.after(100, self._poll_queue)
+
+    def _handle_batch_done(self, summary: dict) -> None:
+        succeeded: list[ProcessResult] = summary["succeeded"]
+        skipped: list[Path] = summary["skipped"]
+        failed: list[tuple[str, str]] = summary["failed"]
+        not_processed: int = summary["not_processed"]
+        cancelled_immediate: bool = summary["cancelled_immediate"]
+        stopped_gracefully: bool = summary["stopped_gracefully"]
+        output_dir: Path = summary["output_dir"]
+        folder_path: Path = summary["folder_path"]
+
+        self.is_running = False
+        self._is_batch_running = False
+        self._set_controls_state(running=False)
+
+        if succeeded:
+            self.last_output = succeeded[-1].final_path
+        elif output_dir.is_dir():
+            self.last_output = output_dir
+        else:
+            self.last_output = folder_path
+
+        self.open_btn.configure(state="normal", text="Ouvrir le dossier de sortie")
+
+        if cancelled_immediate:
+            title = "Lot annulé"
+            self.progress.set(0.0)
+            self.status_label.configure(text="Lot annulé immédiatement.")
+        elif stopped_gracefully:
+            title = "Lot arrêté proprement"
+            self.progress.set(1.0 if succeeded else 0.0)
+            self.status_label.configure(text="Lot arrêté après la vidéo en cours.")
+        else:
+            title = "Bilan du lot"
+            self.progress.set(1.0 if (succeeded or skipped) else 0.0)
+            self.batch_progress.set(1.0)
+            self.status_label.configure(
+                text=(
+                    "Toutes les vidéos étaient déjà traduites."
+                    if (not succeeded and not failed and skipped)
+                    else "Traitement du dossier terminé."
+                )
+            )
+
+        parts = [
+            f"{len(succeeded)} réussie(s)",
+            f"{len(skipped)} ignorée(s)",
+            f"{len(failed)} erreur(s)",
+        ]
+        if not_processed > 0:
+            parts.append(f"{not_processed} non traitée(s)")
+        short_line = " · ".join(parts)
+
+        self.batch_status_label.configure(
+            text=f"{title} : {short_line}",
+            text_color=("gray15", "gray90"),
+        )
+
+        lines = [
+            f"Réussies : {len(succeeded)}",
+            f"Ignorées (déjà traduites) : {len(skipped)}",
+            f"Erreurs : {len(failed)}",
+        ]
+        if not_processed > 0:
+            lines.append(f"Non traitées : {not_processed}")
+        lines.append(f"\nDossier de sortie : {output_dir}")
+
+        if failed:
+            lines.append("\nFichiers en erreur (détail complet dans erreur.log) :")
+            for fname, err in failed[:5]:
+                short_err = err.splitlines()[0][:80]
+                lines.append(f"• {fname} : {short_err}")
+            if len(failed) > 5:
+                lines.append(f"… et {len(failed) - 5} autre(s).")
+
+        messagebox.showinfo(title, "\n".join(lines))
 
     def _open_output_folder(self) -> None:
         if not self.last_output:
             return
-        if sys.platform == "win32":
-            subprocess.Popen(["explorer", f"/select,{self.last_output.resolve()}"])
+        target = self.last_output.resolve()
+        if target.is_dir():
+            if sys.platform == "win32":
+                subprocess.Popen(["explorer", str(target)])
+            else:
+                subprocess.Popen(["xdg-open", str(target)])
         else:
-            subprocess.Popen(["xdg-open", str(self.last_output.parent)])
+            if sys.platform == "win32":
+                subprocess.Popen(["explorer", f"/select,{target}"])
+            else:
+                subprocess.Popen(["xdg-open", str(target.parent)])
 
 
 if __name__ == "__main__":
