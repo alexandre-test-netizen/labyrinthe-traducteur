@@ -19,6 +19,7 @@ if sys.platform == "win32" and getattr(sys, "frozen", False):
         os.environ["PATH"] = os.pathsep.join(_dll_dirs + [os.environ.get("PATH", "")])
 
 import datetime
+import json
 import multiprocessing
 import queue
 import subprocess
@@ -122,6 +123,38 @@ def log_error(context: str, details: str) -> None:
         pass
 
 
+def _settings_path() -> Path:
+    base_dir = (
+        Path(sys.executable).resolve().parent
+        if getattr(sys, "frozen", False)
+        else Path(__file__).resolve().parent
+    )
+    return base_dir / "settings.json"
+
+
+def _load_settings() -> dict:
+    try:
+        path = _settings_path()
+        if path.is_file():
+            data = json.loads(path.read_text(encoding="utf-8"))
+            if isinstance(data, dict):
+                return data
+    except Exception:
+        pass
+    return {}
+
+
+def _save_settings(data: dict) -> None:
+    try:
+        _settings_path().write_text(
+            json.dumps(data, ensure_ascii=False, indent=2),
+            encoding="utf-8",
+            newline="\n",
+        )
+    except Exception:
+        pass
+
+
 def _install_global_error_hooks() -> None:
     def _sys_hook(exc_type, exc_val, exc_tb) -> None:
         tb = "".join(traceback.format_exception(exc_type, exc_val, exc_tb))
@@ -211,6 +244,10 @@ class SubtitleTranslatorApp(_AppBase):
         self.folder_excluded_count: int = 0
 
         self.last_output: Path | None = None
+        saved_dir = _load_settings().get("last_dir")
+        self.last_dir: Path | None = (
+            Path(saved_dir) if isinstance(saved_dir, str) and saved_dir else None
+        )
         self.msg_queue: queue.Queue = queue.Queue()
         self.cancel_event = threading.Event()
         self.graceful_stop_event = threading.Event()
@@ -755,14 +792,34 @@ class SubtitleTranslatorApp(_AppBase):
             hover_color=("#186f3c", "#1d8348"),
         )
 
+    def _get_initial_dir(self) -> Path | None:
+        if self.last_dir is not None and self.last_dir.is_dir():
+            return self.last_dir
+        return None
+
+    def _save_last_dir(self, folder: Path) -> None:
+        try:
+            resolved = folder.resolve()
+            if not resolved.is_dir():
+                return
+            self.last_dir = resolved
+            settings = _load_settings()
+            settings["last_dir"] = str(resolved)
+            _save_settings(settings)
+        except Exception:
+            pass
+
     def _choose_video(self) -> None:
-        path_str = filedialog.askopenfilename(
-            title="Choisir une vidéo",
-            filetypes=[
+        dialog_kwargs: dict = {
+            "title": "Choisir une vidéo",
+            "filetypes": [
                 ("Vidéos", "*.mp4 *.mkv *.avi *.mov *.webm *.wmv *.m4v *.flv"),
                 ("Tous les fichiers", "*.*"),
             ],
-        )
+        }
+        if (init_dir := self._get_initial_dir()) is not None:
+            dialog_kwargs["initialdir"] = str(init_dir)
+        path_str = filedialog.askopenfilename(**dialog_kwargs)
         if not path_str:
             return
         self._preload_video(
@@ -775,6 +832,7 @@ class SubtitleTranslatorApp(_AppBase):
         self.folder_videos = []
         self.folder_excluded_count = 0
         self.video_path = path.resolve()
+        self._save_last_dir(self.video_path.parent)
 
         self.file_label.configure(
             text=_short_name(self.video_path.name, 52),
@@ -793,12 +851,16 @@ class SubtitleTranslatorApp(_AppBase):
         self._refresh_primary_btn_label()
 
     def _choose_folder(self) -> None:
-        path_str = filedialog.askdirectory(
-            title="Choisir un dossier contenant des vidéos"
-        )
+        dialog_kwargs: dict = {
+            "title": "Choisir un dossier contenant des vidéos",
+        }
+        if (init_dir := self._get_initial_dir()) is not None:
+            dialog_kwargs["initialdir"] = str(init_dir)
+        path_str = filedialog.askdirectory(**dialog_kwargs)
         if not path_str:
             return
         folder = Path(path_str).resolve()
+        self._save_last_dir(folder)
         videos, excluded = list_folder_videos(folder)
 
         self.video_path = None

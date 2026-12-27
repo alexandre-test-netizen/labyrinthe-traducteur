@@ -217,6 +217,109 @@ NOISE_REDUCTION_MODES: dict[str, tuple[bool, dict | None]] = {
 }
 NOISE_REDUCTION_DEFAULT = VAD_BALANCED
 
+# Courtes amorces ponctuées pour encourager Whisper (utilisées seulement si la langue source est choisie)
+PUNCTUATION_PROMPTS: dict[str, str] = {
+    "fr": "Bonjour. Voici une phrase complète, avec la ponctuation.",
+    "en": "Hello. This is a complete sentence, with punctuation.",
+    "it": "Ciao. Questa è una frase completa, con la punteggiatura.",
+    "es": "Hola. Esta es una frase completa, con puntuación.",
+    "de": "Hallo. Das ist ein vollständiger Satz, mit Zeichensetzung.",
+    "pt": "Olá. Esta é uma frase completa, com pontuação.",
+    "nl": "Hallo. Dit is een volledige zin, met leestekens.",
+    "fi": "Hei. Tämä on kokonainen lause, jossa on välimerkit.",
+}
+
+_TERMINAL_PUNCT_CHARS = set(".!?…。？！")
+_NON_TERMINAL_PUNCT_CHARS = set(",;:—–-、，；：")
+_CLOSING_WRAPPER_CHARS = "\"'»”’)]}」』"
+
+
+def _strip_closing_wrappers(text: str) -> str:
+    return text.rstrip().rstrip(_CLOSING_WRAPPER_CHARS).rstrip()
+
+
+def _last_significant_char(text: str) -> str:
+    core = _strip_closing_wrappers(text)
+    return core[-1] if core else ""
+
+
+def _default_period_for_lang(lang_code: str) -> str:
+    code = (lang_code or "").lower().split("-")[0]
+    return "。" if code in ("zh", "ja") else "."
+
+
+def _ensure_terminal_punctuation(
+    sentences: list[Sentence], lang_code: str
+) -> list[Sentence]:
+    """Ajoute un point de fin de phrase lorsqu'il manque en fin d'énoncé complet."""
+    if not sentences:
+        return sentences
+
+    period = _default_period_for_lang(lang_code)
+    result: list[Sentence] = []
+    total = len(sentences)
+
+    for i, sent in enumerate(sentences):
+        text = sent.text.strip()
+        if not text:
+            continue
+        last_ch = _last_significant_char(text)
+        if (
+            not last_ch
+            or last_ch in _TERMINAL_PUNCT_CHARS
+            or last_ch in _NON_TERMINAL_PUNCT_CHARS
+        ):
+            result.append(sent)
+            continue
+
+        # Évite de placer un point en plein milieu d'une phrase coupée (suite en minuscule)
+        is_last = i == total - 1
+        should_add = is_last
+        if not is_last:
+            nxt_text = sentences[i + 1].text.strip().lstrip("\"'«“‘([「『")
+            should_add = bool(not nxt_text or not nxt_text[0].islower())
+
+        if should_add:
+            text = f"{text}{period}"
+        result.append(Sentence(sent.start, sent.end, text))
+
+    return result
+
+
+def _restore_terminal_punctuation(
+    src_text: str, tgt_text: str, tgt_lang: str
+) -> str:
+    """Restaure la ponctuation finale si le moteur de traduction l'a supprimée."""
+    cleaned = tgt_text.strip()
+    if not cleaned:
+        return tgt_text
+
+    src_core = _strip_closing_wrappers(src_text)
+    src_last = src_core[-1] if src_core else ""
+    if src_last not in _TERMINAL_PUNCT_CHARS:
+        return cleaned
+
+    tgt_last = _last_significant_char(cleaned)
+    if tgt_last in _TERMINAL_PUNCT_CHARS or tgt_last in _NON_TERMINAL_PUNCT_CHARS:
+        return cleaned
+
+    tgt_code = (tgt_lang or "").lower().split("-")[0]
+    if src_core.endswith("..."):
+        end_mark = "..."
+    elif src_last in ("?", "？"):
+        end_mark = "？" if tgt_code in ("zh", "ja") else "?"
+    elif src_last in ("!", "！"):
+        end_mark = "！" if tgt_code in ("zh", "ja") else "!"
+    elif src_last == "…":
+        end_mark = "…"
+    else:
+        end_mark = _default_period_for_lang(tgt_code)
+
+    if tgt_code == "fr" and end_mark in ("?", "!"):
+        return f"{cleaned} {end_mark}"
+    return f"{cleaned}{end_mark}"
+
+
 # Couleurs du style "Sous titre Labyrinthe"
 LABYRINTHE_FONT_FILE = "Trocchi-Regular.ttf"
 LABYRINTHE_FONT_NAME = "Trocchi"
@@ -438,6 +541,51 @@ def _ends_sentence(word_text: str, next_tok: dict | None, pause_after: float) ->
     return bare[-1] in ".!?。？！"
 
 
+_DANGLING_END_WORDS: set[str] = {
+    # Français
+    "et", "ou", "mais", "car", "ni", "que", "qui", "dont", "de", "du", "des",
+    "à", "au", "aux", "en", "dans", "sur", "sous", "pour", "par", "avec",
+    "sans", "vers", "chez", "entre", "pendant", "durant", "depuis", "lorsque",
+    "quand", "parce", "le", "la", "les", "un", "une", "mon", "ma", "mes",
+    "ton", "ta", "tes", "son", "sa", "ses", "notre", "nos", "votre", "vos",
+    "leur", "leurs", "ce", "cet", "cette", "ces", "ne", "très",
+    # Anglais
+    "and", "or", "but", "nor", "so", "for", "yet", "the", "a", "an", "of",
+    "to", "in", "on", "at", "by", "with", "from", "into", "onto", "about",
+    "through", "during", "between", "under", "over", "without", "within",
+    "that", "which", "who", "whom", "whose", "where", "when", "while",
+    "because", "if", "unless", "my", "your", "his", "her", "its", "our",
+    "their", "this", "these", "those", "very",
+    # Italien
+    "e", "o", "ma", "però", "che", "cui", "di", "del", "dello", "della",
+    "dei", "degli", "delle", "al", "allo", "alla", "ai", "agli", "alle",
+    "da", "dal", "nel", "nella", "su", "sul", "sulla", "con", "per", "tra",
+    "fra", "il", "lo", "i", "gli", "uno", "mio", "tuo", "suo", "nostro",
+    "vostro", "loro", "non", "molto",
+}
+
+
+def _starts_new_segment_sentence(
+    prev_word: str,
+    next_tok: dict | None,
+    pause_after: float,
+    buf_len: int,
+) -> bool:
+    """Coupe entre deux segments Whisper quand une nouvelle phrase (majuscule) démarre sans point."""
+    if next_tok is None or not next_tok.get("new_segment") or buf_len < 3:
+        return False
+    prev_clean = prev_word.strip()
+    if not prev_clean or prev_clean.endswith((",", ";", ":", "—", "–", "-", "'", "’")):
+        return False
+    nxt_clean = next_tok["word"].strip().lstrip("\"'«“‘([「『")
+    if not nxt_clean or not nxt_clean[0].isupper():
+        return False
+    prev_lower = prev_clean.strip("\"'«“‘»”’()[]").lower()
+    if pause_after < 0.5 and prev_lower in _DANGLING_END_WORDS:
+        return False
+    return True
+
+
 def reconstruct_sentences(words: list[dict]) -> list[Sentence]:
     """Regroupe les mots horodatés en phrases complètes."""
     if not words:
@@ -455,6 +603,8 @@ def reconstruct_sentences(words: list[dict]) -> list[Sentence]:
         if next_tok is None:
             should_flush = True
         elif _ends_sentence(tok["word"], next_tok, pause_after):
+            should_flush = True
+        elif _starts_new_segment_sentence(tok["word"], next_tok, pause_after, len(buf)):
             should_flush = True
         elif pause_after >= 1.8 and len(buf) >= 3:
             should_flush = True
@@ -760,7 +910,10 @@ def _translate_sentences(
                 tgt_flores=tgt_flores,
             )
             for sent, t_text in zip(chunk, out_texts):
-                translated.append(Sentence(sent.start, sent.end, t_text or sent.text))
+                final_text = _restore_terminal_punctuation(
+                    sent.text, t_text or sent.text, tgt_code
+                )
+                translated.append(Sentence(sent.start, sent.end, final_text))
             done = min(total, start_i + len(chunk))
             ratio = done / max(1, total)
             progress_cb(
@@ -784,7 +937,10 @@ def _translate_sentences(
     for idx, sent in enumerate(sentences, start=1):
         _check_cancel(cancel_event)
         translated_text = translator.translate(sent.text).strip()
-        translated.append(Sentence(sent.start, sent.end, translated_text or sent.text))
+        final_text = _restore_terminal_punctuation(
+            sent.text, translated_text or sent.text, tgt_code
+        )
+        translated.append(Sentence(sent.start, sent.end, final_text))
         ratio = idx / max(1, total)
         progress_cb(
             p_start + ratio * (p_end - p_start),
@@ -1681,6 +1837,8 @@ def process_video(
     }
     if vad_enabled and vad_params is not None:
         transcribe_kwargs["vad_parameters"] = vad_params
+    if src_code in PUNCTUATION_PROMPTS:
+        transcribe_kwargs["initial_prompt"] = PUNCTUATION_PROMPTS[src_code]
     segments, info = model.transcribe(str(video_path), **transcribe_kwargs)
 
     duration = float(info.duration or 0.0)
@@ -1730,7 +1888,9 @@ def process_video(
             active_pair
         ]
         progress_cb(0.51, "Reconstruction des phrases complètes…")
-        sentences = reconstruct_sentences(words)
+        sentences = _ensure_terminal_punctuation(
+            reconstruct_sentences(words), detected_lang
+        )
 
         bottom_sentences = _translate_sentences(
             sentences=sentences,
@@ -1797,7 +1957,9 @@ def process_video(
 
     # Mode Normal
     progress_cb(0.56, "Reconstruction des phrases complètes…")
-    sentences = reconstruct_sentences(words)
+    sentences = _ensure_terminal_punctuation(
+        reconstruct_sentences(words), detected_lang
+    )
 
     translated_sentences = _translate_sentences(
         sentences=sentences,
