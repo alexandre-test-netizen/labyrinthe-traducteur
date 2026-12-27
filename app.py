@@ -20,6 +20,8 @@ if sys.platform == "win32" and getattr(sys, "frozen", False):
 
 import datetime
 import json
+import gc
+import signal
 import multiprocessing
 import queue
 import subprocess
@@ -155,6 +157,66 @@ def _save_settings(data: dict) -> None:
         pass
 
 
+def _terminate_child_ffmpeg() -> None:
+    """Arrête tout processus descendant ffmpeg/ffprobe lié à cette instance (Linux)."""
+    if not sys.platform.startswith("linux"):
+        return
+    my_pid = os.getpid()
+    proc_dir = Path("/proc")
+    if not proc_dir.is_dir():
+        return
+
+    children_map: dict[int, list[int]] = {}
+    try:
+        for entry in proc_dir.iterdir():
+            if not entry.name.isdigit():
+                continue
+            try:
+                stat_text = (entry / "stat").read_text(
+                    encoding="utf-8", errors="ignore"
+                )
+                rparen = stat_text.rfind(")")
+                if rparen == -1:
+                    continue
+                rest = stat_text[rparen + 2 :].split()
+                ppid = int(rest[1])
+                children_map.setdefault(ppid, []).append(int(entry.name))
+            except Exception:
+                continue
+
+        stack = list(children_map.get(my_pid, []))
+        seen: set[int] = set()
+        killed: list[int] = []
+        while stack:
+            cpid = stack.pop()
+            if cpid in seen:
+                continue
+            seen.add(cpid)
+            stack.extend(children_map.get(cpid, []))
+            try:
+                comm = (
+                    (proc_dir / str(cpid) / "comm")
+                    .read_text(encoding="utf-8", errors="ignore")
+                    .strip()
+                    .lower()
+                )
+                if comm in ("ffmpeg", "ffprobe"):
+                    os.kill(cpid, signal.SIGTERM)
+                    killed.append(cpid)
+            except Exception:
+                continue
+
+        if killed:
+            time.sleep(0.15)
+            for cpid in killed:
+                try:
+                    os.kill(cpid, signal.SIGKILL)
+                except Exception:
+                    pass
+    except Exception:
+        pass
+
+
 def _install_global_error_hooks() -> None:
     def _sys_hook(exc_type, exc_val, exc_tb) -> None:
         tb = "".join(traceback.format_exception(exc_type, exc_val, exc_tb))
@@ -235,8 +297,8 @@ class SubtitleTranslatorApp(_AppBase):
         ctk.set_default_color_theme("blue")
 
         self.title(APP_TITLE)
-        self.geometry("720x805")
-        self.minsize(660, 760)
+        self.geometry("720x850")
+        self.minsize(660, 805)
 
         self.video_path: Path | None = None
         self.folder_path: Path | None = None
@@ -252,6 +314,9 @@ class SubtitleTranslatorApp(_AppBase):
         self.cancel_event = threading.Event()
         self.graceful_stop_event = threading.Event()
         self.is_running = False
+        self._closing = False
+        self._worker_thread: threading.Thread | None = None
+        self.protocol("WM_DELETE_WINDOW", self._on_quit_click)
         self._is_batch_running = False
         self._saved_normal_settings: tuple[str, str, str] | None = None
 
@@ -600,6 +665,16 @@ class SubtitleTranslatorApp(_AppBase):
             command=self._open_output_folder,
         )
         self.open_btn.pack(anchor="e")
+        self.quit_btn = ctk.CTkButton(
+            container,
+            text="Quitter",
+            height=36,
+            fg_color=("#B84040", "#8F3030"),
+            hover_color=("#963232", "#702424"),
+            text_color="white",
+            command=self._on_quit_click,
+        )
+        self.quit_btn.pack(fill="x", pady=(6, 6))
 
     def _register_window_drop_zone(self) -> None:
         if not self._dnd_enabled or DND_FILES is None:
@@ -969,6 +1044,79 @@ class SubtitleTranslatorApp(_AppBase):
             text="Arrêt propre demandé : fin de la vidéo en cours avant de stopper le lot."
         )
 
+    def _on_quit_click(self) -> None:
+        if self._closing:
+            return
+        if self.is_running:
+            confirm = messagebox.askyesno(
+                "Quitter",
+                "Une traduction est en cours.\n"
+                "Arrêter immédiatement le traitement et quitter le traducteur ?",
+                parent=self,
+            )
+            if not confirm:
+                return
+
+        self._closing = True
+        self.cancel_event.set()
+        self.graceful_stop_event.set()
+        try:
+            self.quit_btn.configure(state="disabled", text="Fermeture…")
+        except Exception:
+            pass
+        try:
+            if self.is_running:
+                self.run_btn.configure(state="disabled", text="Arrêt en cours…")
+        except Exception:
+            pass
+
+        worker = self._worker_thread
+        if worker is not None and worker.is_alive():
+            self._wait_worker_then_exit(remaining_checks=30)
+        else:
+            self._finish_quit()
+
+    def _wait_worker_then_exit(self, remaining_checks: int) -> None:
+        worker = self._worker_thread
+        if worker is not None and worker.is_alive() and remaining_checks > 0:
+            self.after(
+                100, lambda: self._wait_worker_then_exit(remaining_checks - 1)
+            )
+            return
+        self._finish_quit()
+
+    def _clear_runtime_refs(self) -> None:
+        try:
+            while True:
+                self.msg_queue.get_nowait()
+        except Exception:
+            pass
+        self.last_output = None
+        self._worker_thread = None
+
+    def _finish_quit(self) -> None:
+        worker = self._worker_thread
+        worker_still_alive = worker is not None and worker.is_alive()
+        _terminate_child_ffmpeg()
+        self._clear_runtime_refs()
+        gc.collect()
+        try:
+            self.quit()
+        except Exception:
+            pass
+        try:
+            self.destroy()
+        except Exception:
+            pass
+        gc.collect()
+        if worker_still_alive:
+            try:
+                sys.stdout.flush()
+                sys.stderr.flush()
+            except Exception:
+                pass
+            os._exit(0)
+
     def _on_primary_click(self) -> None:
         if self.is_running:
             self.cancel_event.set()
@@ -1081,6 +1229,7 @@ class SubtitleTranslatorApp(_AppBase):
             ),
             daemon=True,
         )
+        self._worker_thread = thread
         thread.start()
 
     def _start_batch(self) -> None:
@@ -1152,6 +1301,7 @@ class SubtitleTranslatorApp(_AppBase):
             ),
             daemon=True,
         )
+        self._worker_thread = thread
         thread.start()
 
     def _worker_single(
