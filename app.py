@@ -297,8 +297,18 @@ class SubtitleTranslatorApp(_AppBase):
         ctk.set_default_color_theme("blue")
 
         self.title(APP_TITLE)
-        self.geometry("720x850")
-        self.minsize(660, 805)
+        try:
+            win_scaling = float(self._get_window_scaling())
+        except Exception:
+            win_scaling = 1.0
+        if win_scaling <= 0:
+            win_scaling = 1.0
+        logical_w = self.winfo_screenwidth() / win_scaling
+        logical_h = self.winfo_screenheight() / win_scaling
+        win_w = min(740, max(620, int(logical_w * 0.90)))
+        win_h = min(780, max(480, int(logical_h * 0.82)))
+        self.geometry(f"{win_w}x{win_h}")
+        self.minsize(600, 480)
 
         self.video_path: Path | None = None
         self.folder_path: Path | None = None
@@ -359,21 +369,118 @@ class SubtitleTranslatorApp(_AppBase):
         )
 
     def _build_ui(self) -> None:
-        container = ctk.CTkFrame(self, fg_color="transparent")
-        container.pack(fill="both", expand=True, padx=24, pady=18)
+        # Pied de page fixe : toujours visible, même sur écran court ou mis à l'échelle
+        footer = ctk.CTkFrame(self, fg_color="transparent")
+        footer.pack(side="bottom", fill="x", padx=24, pady=(4, 12))
+
+        ctk.CTkFrame(footer, height=1, fg_color=("gray75", "gray30")).pack(
+            fill="x", pady=(0, 8)
+        )
+
+        # Barre de boutons d'action (accueil : 1 bouton ; lot actif : arrêt propre + annulation immédiate)
+        self.action_row = ctk.CTkFrame(footer, fg_color="transparent")
+        self.action_row.pack(fill="x", pady=(0, 8))
+
+        self.graceful_stop_btn = ctk.CTkButton(
+            self.action_row,
+            text="Finir en cours puis arrêter",
+            height=40,
+            font=ctk.CTkFont(size=14, weight="bold"),
+            fg_color=("#b9770e", "#d68910"),
+            hover_color=("#9a620b", "#b7770d"),
+            command=self._on_graceful_stop_click,
+        )
+
+        self.run_btn = ctk.CTkButton(
+            self.action_row,
+            text="Traduire les sous-titres",
+            height=40,
+            font=ctk.CTkFont(size=15, weight="bold"),
+            fg_color=("#1f8b4c", "#239b56"),
+            hover_color=("#186f3c", "#1d8348"),
+            command=self._on_primary_click,
+        )
+        self.run_btn.pack(side="left", fill="x", expand=True)
+
+        # Progression fichier en cours
+        self.progress = ctk.CTkProgressBar(footer, height=10)
+        self.progress.set(0.0)
+        self.progress.pack(fill="x", pady=(0, 3))
+
+        self.status_label = ctk.CTkLabel(
+            footer,
+            text="Prêt.",
+            anchor="w",
+            wraplength=560,
+            justify="left",
+            text_color=("gray25", "gray80"),
+        )
+        self.status_label.pack(fill="x", pady=(0, 6))
+
+        # Progression globale du lot + estimation du temps restant
+        self.batch_progress = ctk.CTkProgressBar(
+            footer,
+            height=10,
+            progress_color=("#1f8b4c", "#2ecc71"),
+        )
+        self.batch_progress.set(0.0)
+        self.batch_progress.pack(fill="x", pady=(0, 3))
+
+        self.batch_status_label = ctk.CTkLabel(
+            footer,
+            text="Lot : mode vidéo unique",
+            anchor="w",
+            wraplength=560,
+            justify="left",
+            font=ctk.CTkFont(size=12),
+            text_color=("gray45", "gray60"),
+        )
+        self.batch_status_label.pack(fill="x", pady=(0, 8))
+
+        # Boutons bas de fenêtre côte à côte (gain vertical)
+        bottom_btn_row = ctk.CTkFrame(footer, fg_color="transparent")
+        bottom_btn_row.pack(fill="x")
+
+        self.open_btn = ctk.CTkButton(
+            bottom_btn_row,
+            text="Ouvrir le dossier du fichier",
+            height=34,
+            state="disabled",
+            fg_color="transparent",
+            border_width=1,
+            text_color=("gray20", "gray90"),
+            command=self._open_output_folder,
+        )
+        self.open_btn.pack(side="left", padx=(0, 10))
+
+        self.quit_btn = ctk.CTkButton(
+            bottom_btn_row,
+            text="Quitter",
+            width=150,
+            height=34,
+            fg_color=("#B84040", "#8F3030"),
+            hover_color=("#963232", "#702424"),
+            text_color="white",
+            command=self._on_quit_click,
+        )
+        self.quit_btn.pack(side="right")
+
+        # Zone supérieure défilable si la hauteur d'écran ne suffit pas
+        container = ctk.CTkScrollableFrame(self, fg_color="transparent")
+        container.pack(side="top", fill="both", expand=True, padx=16, pady=(10, 0))
 
         # En-tête
         ctk.CTkLabel(
             container,
             text="Du Labyrinthe aux Hypothèses",
-            font=ctk.CTkFont(size=23, weight="bold"),
+            font=ctk.CTkFont(size=22, weight="bold"),
         ).pack(anchor="w")
         ctk.CTkLabel(
             container,
             text="Traducteur de sous-titres phrase par phrase (100 % hors-ligne après le 1er téléchargement)",
             font=ctk.CTkFont(size=12),
             text_color=("gray35", "gray70"),
-        ).pack(anchor="w", pady=(2, 14))
+        ).pack(anchor="w", pady=(2, 10))
 
         # Clic 1 : choix d'une vidéo OU d'un dossier entier
         self._default_drop_border = ("gray65", "gray38")
@@ -383,11 +490,11 @@ class SubtitleTranslatorApp(_AppBase):
             border_color=self._default_drop_border,
             corner_radius=10,
         )
-        self.file_row.pack(fill="x", pady=(0, 8))
+        self.file_row.pack(fill="x", pady=(0, 6))
         self._default_drop_fg = self.file_row.cget("fg_color")
 
         file_inner = ctk.CTkFrame(self.file_row, fg_color="transparent")
-        file_inner.pack(fill="x", padx=12, pady=10)
+        file_inner.pack(fill="x", padx=12, pady=8)
 
         btn_col = ctk.CTkFrame(file_inner, fg_color="transparent")
         btn_col.pack(side="left")
@@ -396,16 +503,16 @@ class SubtitleTranslatorApp(_AppBase):
             btn_col,
             text="1. Choisir une vidéo…",
             width=185,
-            height=34,
+            height=32,
             command=self._choose_video,
         )
-        self.pick_btn.pack(fill="x", pady=(0, 6))
+        self.pick_btn.pack(fill="x", pady=(0, 5))
 
         self.pick_folder_btn = ctk.CTkButton(
             btn_col,
             text="Choisir un dossier…",
             width=185,
-            height=34,
+            height=32,
             fg_color=("gray55", "gray32"),
             hover_color=("gray45", "gray25"),
             command=self._choose_folder,
@@ -432,7 +539,7 @@ class SubtitleTranslatorApp(_AppBase):
             file_text_box,
             text=hint_text,
             anchor="w",
-            wraplength=420,
+            wraplength=360,
             justify="left",
             font=ctk.CTkFont(size=11),
             text_color=("gray45", "gray60"),
@@ -441,7 +548,7 @@ class SubtitleTranslatorApp(_AppBase):
 
         # Options de lot (actives uniquement quand un dossier est sélectionné)
         batch_opts_row = ctk.CTkFrame(container, fg_color="transparent")
-        batch_opts_row.pack(fill="x", pady=(0, 12))
+        batch_opts_row.pack(fill="x", pady=(0, 8))
 
         self.subdir_var = ctk.BooleanVar(value=True)
         self.subdir_chk = ctk.CTkCheckBox(
@@ -463,16 +570,16 @@ class SubtitleTranslatorApp(_AppBase):
 
         # Langues & qualité Whisper
         opts_frame = ctk.CTkFrame(container)
-        opts_frame.pack(fill="x", pady=(0, 12))
+        opts_frame.pack(fill="x", pady=(0, 8))
         opts_frame.grid_columnconfigure((0, 1, 2), weight=1, uniform="col")
 
         ctk.CTkLabel(opts_frame, text="Langue audio").grid(
-            row=0, column=0, sticky="w", padx=12, pady=(10, 2)
+            row=0, column=0, sticky="w", padx=12, pady=(8, 2)
         )
         self.tgt_label = ctk.CTkLabel(opts_frame, text="Traduire vers")
-        self.tgt_label.grid(row=0, column=1, sticky="w", padx=12, pady=(10, 2))
+        self.tgt_label.grid(row=0, column=1, sticky="w", padx=12, pady=(8, 2))
         ctk.CTkLabel(opts_frame, text="Qualité Whisper").grid(
-            row=0, column=2, sticky="w", padx=12, pady=(10, 2)
+            row=0, column=2, sticky="w", padx=12, pady=(8, 2)
         )
 
         self.src_var = ctk.StringVar(value="Détection auto")
@@ -481,7 +588,7 @@ class SubtitleTranslatorApp(_AppBase):
             variable=self.src_var,
             values=["Détection auto"] + list(LANGUAGES.keys()),
         )
-        self.src_menu.grid(row=1, column=0, sticky="ew", padx=12, pady=(0, 12))
+        self.src_menu.grid(row=1, column=0, sticky="ew", padx=12, pady=(0, 8))
 
         self.tgt_var = ctk.StringVar(value="Français")
         self.tgt_menu = ctk.CTkOptionMenu(
@@ -489,7 +596,7 @@ class SubtitleTranslatorApp(_AppBase):
             variable=self.tgt_var,
             values=list(LANGUAGES.keys()),
         )
-        self.tgt_menu.grid(row=1, column=1, sticky="ew", padx=12, pady=(0, 12))
+        self.tgt_menu.grid(row=1, column=1, sticky="ew", padx=12, pady=(0, 8))
 
         self.qual_var = ctk.StringVar(value="Précise (medium)")
         self.qual_menu = ctk.CTkOptionMenu(
@@ -497,7 +604,7 @@ class SubtitleTranslatorApp(_AppBase):
             variable=self.qual_var,
             values=list(WHISPER_MODELS.keys()),
         )
-        self.qual_menu.grid(row=1, column=2, sticky="ew", padx=12, pady=(0, 12))
+        self.qual_menu.grid(row=1, column=2, sticky="ew", padx=12, pady=(0, 8))
 
         ctk.CTkLabel(opts_frame, text="Moteur de traduction").grid(
             row=2, column=0, sticky="w", padx=12, pady=(0, 2)
@@ -513,7 +620,7 @@ class SubtitleTranslatorApp(_AppBase):
             values=TRANSLATION_ENGINES,
             command=self._on_engine_or_vad_change,
         )
-        self.engine_menu.grid(row=3, column=0, sticky="ew", padx=12, pady=(0, 6))
+        self.engine_menu.grid(row=3, column=0, sticky="ew", padx=12, pady=(0, 4))
 
         self.vad_var = ctk.StringVar(value=NOISE_REDUCTION_DEFAULT)
         self.vad_menu = ctk.CTkOptionMenu(
@@ -523,28 +630,28 @@ class SubtitleTranslatorApp(_AppBase):
             command=self._on_engine_or_vad_change,
         )
         self.vad_menu.grid(
-            row=3, column=1, columnspan=2, sticky="ew", padx=12, pady=(0, 6)
+            row=3, column=1, columnspan=2, sticky="ew", padx=12, pady=(0, 4)
         )
 
         self.engine_vad_note_label = ctk.CTkLabel(
             opts_frame,
             text="",
             anchor="w",
-            wraplength=630,
+            wraplength=560,
             justify="left",
             font=ctk.CTkFont(size=11),
             text_color=("gray35", "gray65"),
         )
         self.engine_vad_note_label.grid(
-            row=4, column=0, columnspan=3, sticky="ew", padx=12, pady=(0, 10)
+            row=4, column=0, columnspan=3, sticky="ew", padx=12, pady=(0, 8)
         )
 
         # Mode bilingue + Format de sortie + style d'incrustation
         out_frame = ctk.CTkFrame(container)
-        out_frame.pack(fill="x", pady=(0, 14))
+        out_frame.pack(fill="x", pady=(0, 8))
 
         bilingual_row = ctk.CTkFrame(out_frame, fg_color="transparent")
-        bilingual_row.pack(fill="x", padx=12, pady=(10, 4))
+        bilingual_row.pack(fill="x", padx=12, pady=(8, 2))
         ctk.CTkLabel(bilingual_row, text="Mode").pack(side="left")
 
         self.bilingual_mode_var = ctk.StringVar(value=MODE_FR_IT)
@@ -563,10 +670,10 @@ class SubtitleTranslatorApp(_AppBase):
             font=ctk.CTkFont(size=11),
             text_color=("gray35", "gray65"),
         )
-        self.bilingual_note_label.pack(fill="x", padx=12, pady=(0, 6))
+        self.bilingual_note_label.pack(fill="x", padx=12, pady=(0, 4))
 
         mode_row = ctk.CTkFrame(out_frame, fg_color="transparent")
-        mode_row.pack(fill="x", padx=12, pady=(0, 8))
+        mode_row.pack(fill="x", padx=12, pady=(0, 6))
         self.mode_label = ctk.CTkLabel(mode_row, text="Format de sortie")
         self.mode_label.pack(side="left")
 
@@ -580,7 +687,7 @@ class SubtitleTranslatorApp(_AppBase):
         self.mode_seg.pack(side="right")
 
         style_row = ctk.CTkFrame(out_frame, fg_color="transparent")
-        style_row.pack(fill="x", padx=12, pady=(0, 10))
+        style_row.pack(fill="x", padx=12, pady=(0, 8))
         self.style_label = ctk.CTkLabel(style_row, text="Style (MP4 incrusté)")
         self.style_label.pack(side="left")
 
@@ -592,89 +699,6 @@ class SubtitleTranslatorApp(_AppBase):
             width=240,
         )
         self.style_menu.pack(side="right")
-
-        # Barre de boutons d'action (accueil : 1 bouton ; lot actif : arrêt propre + annulation immédiate)
-        self.action_row = ctk.CTkFrame(container, fg_color="transparent")
-        self.action_row.pack(fill="x", pady=(0, 12))
-
-        self.graceful_stop_btn = ctk.CTkButton(
-            self.action_row,
-            text="Finir en cours puis arrêter",
-            height=46,
-            font=ctk.CTkFont(size=14, weight="bold"),
-            fg_color=("#b9770e", "#d68910"),
-            hover_color=("#9a620b", "#b7770d"),
-            command=self._on_graceful_stop_click,
-        )
-
-        self.run_btn = ctk.CTkButton(
-            self.action_row,
-            text="Traduire les sous-titres",
-            height=46,
-            font=ctk.CTkFont(size=15, weight="bold"),
-            fg_color=("#1f8b4c", "#239b56"),
-            hover_color=("#186f3c", "#1d8348"),
-            command=self._on_primary_click,
-        )
-        self.run_btn.pack(side="left", fill="x", expand=True)
-
-        # Progression fichier en cours
-        self.progress = ctk.CTkProgressBar(container, height=11)
-        self.progress.set(0.0)
-        self.progress.pack(fill="x", pady=(0, 4))
-
-        self.status_label = ctk.CTkLabel(
-            container,
-            text="Prêt.",
-            anchor="w",
-            wraplength=660,
-            justify="left",
-            text_color=("gray25", "gray80"),
-        )
-        self.status_label.pack(fill="x", pady=(0, 8))
-
-        # Progression globale du lot + estimation du temps restant
-        self.batch_progress = ctk.CTkProgressBar(
-            container,
-            height=11,
-            progress_color=("#1f8b4c", "#2ecc71"),
-        )
-        self.batch_progress.set(0.0)
-        self.batch_progress.pack(fill="x", pady=(0, 4))
-
-        self.batch_status_label = ctk.CTkLabel(
-            container,
-            text="Lot : mode vidéo unique",
-            anchor="w",
-            wraplength=660,
-            justify="left",
-            font=ctk.CTkFont(size=12),
-            text_color=("gray45", "gray60"),
-        )
-        self.batch_status_label.pack(fill="x", pady=(0, 10))
-
-        # Ouvrir le dossier du fichier produit
-        self.open_btn = ctk.CTkButton(
-            container,
-            text="Ouvrir le dossier du fichier",
-            height=34,
-            state="disabled",
-            fg_color="transparent",
-            border_width=1,
-            text_color=("gray20", "gray90"),
-            command=self._open_output_folder,
-        )
-        self.open_btn.pack(anchor="e")
-        self.quit_btn = ctk.CTkButton(
-            container,
-            text="Quitter",
-            height=36,
-            fg_color=("#B84040", "#8F3030"),
-            hover_color=("#963232", "#702424"),
-            text_color="white",
-            command=self._on_quit_click,
-        )
-        self.quit_btn.pack(fill="x", pady=(6, 6))
 
     def _register_window_drop_zone(self) -> None:
         if not self._dnd_enabled or DND_FILES is None:
