@@ -249,8 +249,8 @@ def _default_period_for_lang(lang_code: str) -> str:
 
 
 def _ensure_terminal_punctuation(
-    sentences: list[Sentence], lang_code: str
-) -> list[Sentence]:
+    sentences: list["Sentence"], lang_code: str
+) -> list["Sentence"]:
     """Ajoute un point de fin de phrase lorsqu'il manque en fin d'énoncé complet."""
     if not sentences:
         return sentences
