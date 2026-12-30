@@ -90,6 +90,7 @@ BILINGUAL_MODE_TO_PAIR: dict[str, str] = {
     MODE_EN_IT: BILINGUAL_EN_IT,
 }
 BATCH_SUBDIR_NAME = "traduits"
+OUTPUT_MODES = ("Fichier .srt", "MKV activable", "MP4 incrusté")
 
 
 # Évite les plantages de stdout/stderr avec PyInstaller --windowed
@@ -146,15 +147,94 @@ def _load_settings() -> dict:
     return {}
 
 
+_SETTINGS_LOCK = threading.Lock()
+
+
 def _save_settings(data: dict) -> None:
+    tmp_path: Path | None = None
     try:
-        _settings_path().write_text(
+        path = _settings_path()
+        path.parent.mkdir(parents=True, exist_ok=True)
+        tmp_path = path.with_name(
+            f".{path.stem}_{os.getpid()}_{threading.get_ident()}.tmp"
+        )
+        tmp_path.write_text(
             json.dumps(data, ensure_ascii=False, indent=2),
             encoding="utf-8",
             newline="\n",
         )
+        os.replace(tmp_path, path)
+        tmp_path = None
     except Exception:
         pass
+    finally:
+        if tmp_path is not None and tmp_path.exists():
+            try:
+                tmp_path.unlink()
+            except OSError:
+                pass
+
+
+def _extract_saved_prefs(data: dict) -> dict:
+    raw = data.get("last_settings")
+    if not isinstance(raw, dict):
+        raw = {}
+
+    qual = raw.get("qual")
+    engine = raw.get("engine")
+    vad = raw.get("vad")
+    subdir = raw.get("subdir")
+    skip_existing = raw.get("skip_existing")
+    tgt = raw.get("tgt")
+    output_mode = raw.get("output_mode")
+    style = raw.get("style")
+
+    return {
+        "qual": (
+            qual
+            if isinstance(qual, str) and qual in WHISPER_MODELS
+            else "Précise (medium)"
+        ),
+        "engine": (
+            engine
+            if isinstance(engine, str) and engine in TRANSLATION_ENGINES
+            else ENGINE_ARGOS
+        ),
+        "vad": (
+            vad
+            if isinstance(vad, str) and vad in NOISE_REDUCTION_MODES
+            else NOISE_REDUCTION_DEFAULT
+        ),
+        "subdir": subdir if isinstance(subdir, bool) else True,
+        "skip_existing": skip_existing if isinstance(skip_existing, bool) else True,
+        "tgt": tgt if isinstance(tgt, str) and tgt in LANGUAGES else "Français",
+        "output_mode": (
+            output_mode
+            if isinstance(output_mode, str) and output_mode in OUTPUT_MODES
+            else "MP4 incrusté"
+        ),
+        "style": (
+            style
+            if isinstance(style, str) and style in SUBTITLE_STYLES
+            else STYLE_LABYRINTHE
+        ),
+    }
+
+
+def _save_run_prefs(prefs: dict) -> None:
+    with _SETTINGS_LOCK:
+        settings = _load_settings()
+        current = settings.get("last_settings")
+        current = dict(current) if isinstance(current, dict) else {}
+        for key in ("qual", "engine", "vad", "subdir", "skip_existing"):
+            if key in prefs:
+                current[key] = prefs[key]
+        if prefs.get("save_normal"):
+            for key in ("tgt", "output_mode", "style"):
+                if key in prefs:
+                    current[key] = prefs[key]
+        settings["last_settings"] = current
+        _save_settings(settings)
 
 
 def _terminate_child_ffmpeg() -> None:
@@ -316,10 +396,12 @@ class SubtitleTranslatorApp(_AppBase):
         self.folder_excluded_count: int = 0
 
         self.last_output: Path | None = None
-        saved_dir = _load_settings().get("last_dir")
+        saved_settings = _load_settings()
+        saved_dir = saved_settings.get("last_dir")
         self.last_dir: Path | None = (
             Path(saved_dir) if isinstance(saved_dir, str) and saved_dir else None
         )
+        self._startup_prefs = _extract_saved_prefs(saved_settings)
         self.msg_queue: queue.Queue = queue.Queue()
         self.cancel_event = threading.Event()
         self.graceful_stop_event = threading.Event()
@@ -328,7 +410,11 @@ class SubtitleTranslatorApp(_AppBase):
         self._worker_thread: threading.Thread | None = None
         self.protocol("WM_DELETE_WINDOW", self._on_quit_click)
         self._is_batch_running = False
-        self._saved_normal_settings: tuple[str, str, str] | None = None
+        self._saved_normal_settings: tuple[str, str, str] | None = (
+            self._startup_prefs["tgt"],
+            self._startup_prefs["output_mode"],
+            self._startup_prefs["style"],
+        )
 
         self._build_ui()
         self._register_window_drop_zone()
@@ -550,7 +636,7 @@ class SubtitleTranslatorApp(_AppBase):
         batch_opts_row = ctk.CTkFrame(container, fg_color="transparent")
         batch_opts_row.pack(fill="x", pady=(0, 8))
 
-        self.subdir_var = ctk.BooleanVar(value=True)
+        self.subdir_var = ctk.BooleanVar(value=self._startup_prefs["subdir"])
         self.subdir_chk = ctk.CTkCheckBox(
             batch_opts_row,
             text=f"Ranger les sorties dans « {BATCH_SUBDIR_NAME}/ »",
@@ -559,7 +645,7 @@ class SubtitleTranslatorApp(_AppBase):
         )
         self.subdir_chk.pack(side="left", padx=(2, 20))
 
-        self.skip_existing_var = ctk.BooleanVar(value=True)
+        self.skip_existing_var = ctk.BooleanVar(value=self._startup_prefs["skip_existing"])
         self.skip_existing_chk = ctk.CTkCheckBox(
             batch_opts_row,
             text="Ignorer les vidéos déjà traduites",
@@ -598,7 +684,7 @@ class SubtitleTranslatorApp(_AppBase):
         )
         self.tgt_menu.grid(row=1, column=1, sticky="ew", padx=12, pady=(0, 8))
 
-        self.qual_var = ctk.StringVar(value="Précise (medium)")
+        self.qual_var = ctk.StringVar(value=self._startup_prefs["qual"])
         self.qual_menu = ctk.CTkOptionMenu(
             opts_frame,
             variable=self.qual_var,
@@ -613,7 +699,7 @@ class SubtitleTranslatorApp(_AppBase):
             row=2, column=1, columnspan=2, sticky="w", padx=12, pady=(0, 2)
         )
 
-        self.engine_var = ctk.StringVar(value=ENGINE_ARGOS)
+        self.engine_var = ctk.StringVar(value=self._startup_prefs["engine"])
         self.engine_menu = ctk.CTkOptionMenu(
             opts_frame,
             variable=self.engine_var,
@@ -622,7 +708,7 @@ class SubtitleTranslatorApp(_AppBase):
         )
         self.engine_menu.grid(row=3, column=0, sticky="ew", padx=12, pady=(0, 4))
 
-        self.vad_var = ctk.StringVar(value=NOISE_REDUCTION_DEFAULT)
+        self.vad_var = ctk.StringVar(value=self._startup_prefs["vad"])
         self.vad_menu = ctk.CTkOptionMenu(
             opts_frame,
             variable=self.vad_var,
@@ -902,9 +988,10 @@ class SubtitleTranslatorApp(_AppBase):
             if not resolved.is_dir():
                 return
             self.last_dir = resolved
-            settings = _load_settings()
-            settings["last_dir"] = str(resolved)
-            _save_settings(settings)
+            with _SETTINGS_LOCK:
+                settings = _load_settings()
+                settings["last_dir"] = str(resolved)
+                _save_settings(settings)
         except Exception:
             pass
 
@@ -1200,6 +1287,28 @@ class SubtitleTranslatorApp(_AppBase):
             self.vad_var.get(),
         )
 
+    def _snapshot_run_prefs(
+        self,
+        bilingual_pair: str | None,
+        target: str,
+        qual_label: str,
+        mode: str,
+        style: str,
+        translation_engine: str,
+        noise_reduction: str,
+    ) -> dict:
+        return {
+            "qual": qual_label,
+            "engine": translation_engine,
+            "vad": noise_reduction,
+            "subdir": bool(self.subdir_var.get()),
+            "skip_existing": bool(self.skip_existing_var.get()),
+            "save_normal": bilingual_pair is None,
+            "tgt": target,
+            "output_mode": mode,
+            "style": style,
+        }
+
     def _start_translation(self) -> None:
         if not self.video_path:
             messagebox.showwarning(
@@ -1238,6 +1347,16 @@ class SubtitleTranslatorApp(_AppBase):
             text_color=("gray45", "gray60"),
         )
 
+        run_prefs = self._snapshot_run_prefs(
+            bilingual_pair=bilingual_pair,
+            target=target,
+            qual_label=qual_label,
+            mode=mode,
+            style=style,
+            translation_engine=translation_engine,
+            noise_reduction=noise_reduction,
+        )
+
         thread = threading.Thread(
             target=self._worker_single,
             args=(
@@ -1250,6 +1369,7 @@ class SubtitleTranslatorApp(_AppBase):
                 bilingual_pair,
                 translation_engine,
                 noise_reduction,
+                run_prefs,
             ),
             daemon=True,
         )
@@ -1307,6 +1427,16 @@ class SubtitleTranslatorApp(_AppBase):
             text_color=("gray25", "gray80"),
         )
 
+        run_prefs = self._snapshot_run_prefs(
+            bilingual_pair=bilingual_pair,
+            target=target,
+            qual_label=qual_label,
+            mode=mode,
+            style=style,
+            translation_engine=translation_engine,
+            noise_reduction=noise_reduction,
+        )
+
         thread = threading.Thread(
             target=self._worker_batch,
             args=(
@@ -1322,6 +1452,7 @@ class SubtitleTranslatorApp(_AppBase):
                 bilingual_pair,
                 translation_engine,
                 noise_reduction,
+                run_prefs,
             ),
             daemon=True,
         )
@@ -1339,6 +1470,7 @@ class SubtitleTranslatorApp(_AppBase):
         bilingual_pair: str | None,
         translation_engine: str,
         noise_reduction: str,
+        run_prefs: dict | None = None,
     ) -> None:
         try:
             result = process_video(
@@ -1356,6 +1488,8 @@ class SubtitleTranslatorApp(_AppBase):
                 translation_engine=translation_engine,
                 noise_reduction=noise_reduction,
             )
+            if run_prefs is not None:
+                _save_run_prefs(run_prefs)
             self.msg_queue.put(("done", result))
         except CancelledError:
             self.msg_queue.put(("cancelled",))
@@ -1377,6 +1511,7 @@ class SubtitleTranslatorApp(_AppBase):
         bilingual_pair: str | None,
         translation_engine: str,
         noise_reduction: str,
+        run_prefs: dict | None = None,
     ) -> None:
         succeeded: list[ProcessResult] = []
         skipped: list[Path] = []
@@ -1611,6 +1746,8 @@ class SubtitleTranslatorApp(_AppBase):
                 )
                 elapsed_this = max(0.01, time.monotonic() - cur_start)
                 succeeded.append(result)
+                if run_prefs is not None:
+                    _save_run_prefs(run_prefs)
                 done_all_time += elapsed_this
                 done_all_count += 1
                 if cur_dur > 0.0:
