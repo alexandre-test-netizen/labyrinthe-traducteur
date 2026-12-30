@@ -16,7 +16,7 @@ jobs:
       - name: Verification de la police Trocchi
         shell: pwsh
         run: |
-          if (-not (Test-Path "fonts\Trocchi-Regular.ttf")) {
+          if (-not (Test-Path "fonts\SpecialElite-Regular.ttf")) {
             throw "fonts\Trocchi-Regular.ttf est manquant dans le depot."
           }
 
