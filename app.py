@@ -47,8 +47,12 @@ from subtitle_engine import (
     BILINGUAL_FR_IT,
     ENGINE_ARGOS,
     ENGINE_NLLB_1_3B,
+    DEFAULT_FONT_SIZE_LABEL,
     ENGINE_NLLB_600M,
+    LABYRINTHE_BG_COLORS,
+    LABYRINTHE_BG_DEFAULT,
     LABYRINTHE_FONT_FILE,
+    SUBTITLE_FONT_SIZES,
     NOISE_REDUCTION_DEFAULT,
     NOISE_REDUCTION_MODES,
     TRANSLATION_ENGINES,
@@ -188,6 +192,8 @@ def _extract_saved_prefs(data: dict) -> dict:
     tgt = raw.get("tgt")
     output_mode = raw.get("output_mode")
     style = raw.get("style")
+    lab_bg = raw.get("lab_bg")
+    font_size = raw.get("font_size")
 
     return {
         "qual": (
@@ -218,6 +224,16 @@ def _extract_saved_prefs(data: dict) -> dict:
             if isinstance(style, str) and style in SUBTITLE_STYLES
             else STYLE_LABYRINTHE
         ),
+        "lab_bg": (
+            lab_bg
+            if isinstance(lab_bg, str) and lab_bg in LABYRINTHE_BG_COLORS
+            else LABYRINTHE_BG_DEFAULT
+        ),
+        "font_size": (
+            font_size
+            if isinstance(font_size, str) and font_size in SUBTITLE_FONT_SIZES
+            else DEFAULT_FONT_SIZE_LABEL
+        ),
     }
 
 
@@ -226,7 +242,15 @@ def _save_run_prefs(prefs: dict) -> None:
         settings = _load_settings()
         current = settings.get("last_settings")
         current = dict(current) if isinstance(current, dict) else {}
-        for key in ("qual", "engine", "vad", "subdir", "skip_existing"):
+        for key in (
+            "qual",
+            "engine",
+            "vad",
+            "subdir",
+            "skip_existing",
+            "lab_bg",
+            "font_size",
+        ):
             if key in prefs:
                 current[key] = prefs[key]
         if prefs.get("save_normal"):
@@ -235,6 +259,10 @@ def _save_run_prefs(prefs: dict) -> None:
                     current[key] = prefs[key]
         settings["last_settings"] = current
         _save_settings(settings)
+
+
+def _save_style_prefs(lab_bg: str, font_size: str) -> None:
+    _save_run_prefs({"lab_bg": lab_bg, "font_size": font_size})
 
 
 def _terminate_child_ffmpeg() -> None:
@@ -419,6 +447,7 @@ class SubtitleTranslatorApp(_AppBase):
         self._build_ui()
         self._register_window_drop_zone()
         self._apply_mode_ui_state()
+        self._refresh_subtitle_preview()
         self._refresh_engine_vad_note()
         self._apply_batch_options_state()
         self._refresh_primary_btn_label()
@@ -773,7 +802,7 @@ class SubtitleTranslatorApp(_AppBase):
         self.mode_seg.pack(side="right")
 
         style_row = ctk.CTkFrame(out_frame, fg_color="transparent")
-        style_row.pack(fill="x", padx=12, pady=(0, 8))
+        style_row.pack(fill="x", padx=12, pady=(0, 6))
         self.style_label = ctk.CTkLabel(style_row, text="Style (MP4 incrusté)")
         self.style_label.pack(side="left")
 
@@ -783,8 +812,52 @@ class SubtitleTranslatorApp(_AppBase):
             variable=self.style_var,
             values=SUBTITLE_STYLES,
             width=240,
+            command=self._on_style_change,
         )
         self.style_menu.pack(side="right")
+
+        lab_bg_row = ctk.CTkFrame(out_frame, fg_color="transparent")
+        lab_bg_row.pack(fill="x", padx=12, pady=(0, 6))
+        self.lab_bg_label = ctk.CTkLabel(lab_bg_row, text="Fond Labyrinthe")
+        self.lab_bg_label.pack(side="left")
+
+        lab_bg_right = ctk.CTkFrame(lab_bg_row, fg_color="transparent")
+        lab_bg_right.pack(side="right")
+
+        self.lab_bg_var = ctk.StringVar(value=self._startup_prefs["lab_bg"])
+        self.lab_bg_menu = ctk.CTkOptionMenu(
+            lab_bg_right,
+            variable=self.lab_bg_var,
+            values=list(LABYRINTHE_BG_COLORS.keys()),
+            width=166,
+            command=self._on_appearance_change,
+        )
+        self.lab_bg_menu.pack(side="right")
+
+        self.subtitle_preview = ctk.CTkLabel(
+            lab_bg_right,
+            text="Aperçu",
+            width=66,
+            height=26,
+            corner_radius=5,
+            font=ctk.CTkFont(size=11, weight="bold"),
+        )
+        self.subtitle_preview.pack(side="right", padx=(0, 8))
+
+        font_size_row = ctk.CTkFrame(out_frame, fg_color="transparent")
+        font_size_row.pack(fill="x", padx=12, pady=(0, 8))
+        self.font_size_label = ctk.CTkLabel(font_size_row, text="Taille de police (MP4)")
+        self.font_size_label.pack(side="left")
+
+        self.font_size_var = ctk.StringVar(value=self._startup_prefs["font_size"])
+        self.font_size_menu = ctk.CTkOptionMenu(
+            font_size_row,
+            variable=self.font_size_var,
+            values=list(SUBTITLE_FONT_SIZES.keys()),
+            width=240,
+            command=self._on_appearance_change,
+        )
+        self.font_size_menu.pack(side="right")
 
     def _register_window_drop_zone(self) -> None:
         if not self._dnd_enabled or DND_FILES is None:
@@ -900,10 +973,15 @@ class SubtitleTranslatorApp(_AppBase):
             self.mode_label.configure(text_color=("gray55", "gray45"))
             self.style_menu.configure(state="disabled")
             self.style_label.configure(text_color=("gray55", "gray45"))
+            self.lab_bg_menu.configure(state="normal")
+            self.lab_bg_label.configure(text_color=("gray10", "gray90"))
+            self.font_size_menu.configure(state="normal")
+            self.font_size_label.configure(text_color=("gray10", "gray90"))
             bottom_tag = "EN" if selected == MODE_EN_IT else "FR"
             self.bilingual_note_label.configure(
                 text=f"{bottom_tag} (Labyrinthe) en bas · IT (Classique blanc, discret) en haut · MP4 seul (sans .srt)"
             )
+            self._refresh_subtitle_preview()
         else:
             self.tgt_menu.configure(state="normal")
             self.tgt_label.configure(text_color=("gray10", "gray90"))
@@ -942,9 +1020,56 @@ class SubtitleTranslatorApp(_AppBase):
         if selected_mode == "MP4 incrusté":
             self.style_menu.configure(state="normal")
             self.style_label.configure(text_color=("gray10", "gray90"))
+            self.font_size_menu.configure(state="normal")
+            self.font_size_label.configure(text_color=("gray10", "gray90"))
+            if self.style_var.get() == STYLE_LABYRINTHE:
+                self.lab_bg_menu.configure(state="normal")
+                self.lab_bg_label.configure(text_color=("gray10", "gray90"))
+            else:
+                self.lab_bg_menu.configure(state="disabled")
+                self.lab_bg_label.configure(text_color=("gray55", "gray45"))
         else:
             self.style_menu.configure(state="disabled")
             self.style_label.configure(text_color=("gray55", "gray45"))
+            self.lab_bg_menu.configure(state="disabled")
+            self.lab_bg_label.configure(text_color=("gray55", "gray45"))
+            self.font_size_menu.configure(state="disabled")
+            self.font_size_label.configure(text_color=("gray55", "gray45"))
+        self._refresh_subtitle_preview()
+
+    def _on_style_change(self, _selected_style: str) -> None:
+        if self.is_running:
+            return
+        self._on_mode_change(self.mode_var.get())
+
+    def _on_appearance_change(self, _value: str) -> None:
+        self._refresh_subtitle_preview()
+        _save_style_prefs(self.lab_bg_var.get(), self.font_size_var.get())
+
+    def _refresh_subtitle_preview(self) -> None:
+        size_label = self.font_size_var.get()
+        ref = SUBTITLE_FONT_SIZES.get(size_label, 18)
+        preview_pt = {14: 10, 16: 11, 18: 12, 21: 13, 24: 14}.get(ref, 12)
+        is_bilingual = self.bilingual_mode_var.get() in BILINGUAL_MODE_TO_PAIR
+        use_lab_colors = is_bilingual or self.style_var.get() == STYLE_LABYRINTHE
+        if use_lab_colors:
+            bg_hex, fg_hex = LABYRINTHE_BG_COLORS.get(
+                self.lab_bg_var.get(),
+                LABYRINTHE_BG_COLORS[LABYRINTHE_BG_DEFAULT],
+            )
+            self.subtitle_preview.configure(
+                text="Aperçu",
+                fg_color=f"#{bg_hex}",
+                text_color=f"#{fg_hex}",
+                font=ctk.CTkFont(size=preview_pt, weight="bold"),
+            )
+        else:
+            self.subtitle_preview.configure(
+                text="Aperçu",
+                fg_color="#1c1c1c",
+                text_color="#FFFFFF",
+                font=ctk.CTkFont(size=preview_pt, weight="bold"),
+            )
 
     def _apply_batch_options_state(self) -> None:
         is_folder = self.folder_path is not None
@@ -1111,6 +1236,10 @@ class SubtitleTranslatorApp(_AppBase):
             self.mode_label.configure(text_color=("gray55", "gray45"))
             self.style_menu.configure(state="disabled")
             self.style_label.configure(text_color=("gray55", "gray45"))
+            self.lab_bg_menu.configure(state="disabled")
+            self.lab_bg_label.configure(text_color=("gray55", "gray45"))
+            self.font_size_menu.configure(state="disabled")
+            self.font_size_label.configure(text_color=("gray55", "gray45"))
             self.subdir_chk.configure(state="disabled")
             self.skip_existing_chk.configure(state="disabled")
 
@@ -1265,7 +1394,7 @@ class SubtitleTranslatorApp(_AppBase):
 
     def _current_run_params(
         self,
-    ) -> tuple[str, str, str, str, str, str | None, str, str]:
+    ) -> tuple[str, str, str, str, str, str | None, str, str, str, str]:
         bilingual_pair = BILINGUAL_MODE_TO_PAIR.get(self.bilingual_mode_var.get())
         is_bilingual = bilingual_pair is not None
         mode = "MP4 incrusté" if is_bilingual else self.mode_var.get()
@@ -1285,6 +1414,8 @@ class SubtitleTranslatorApp(_AppBase):
             bilingual_pair,
             self.engine_var.get(),
             self.vad_var.get(),
+            self.lab_bg_var.get(),
+            self.font_size_var.get(),
         )
 
     def _snapshot_run_prefs(
@@ -1296,6 +1427,8 @@ class SubtitleTranslatorApp(_AppBase):
         style: str,
         translation_engine: str,
         noise_reduction: str,
+        lab_bg: str = LABYRINTHE_BG_DEFAULT,
+        font_size: str = DEFAULT_FONT_SIZE_LABEL,
     ) -> dict:
         return {
             "qual": qual_label,
@@ -1307,6 +1440,8 @@ class SubtitleTranslatorApp(_AppBase):
             "tgt": target,
             "output_mode": mode,
             "style": style,
+            "lab_bg": lab_bg,
+            "font_size": font_size,
         }
 
     def _start_translation(self) -> None:
@@ -1326,6 +1461,8 @@ class SubtitleTranslatorApp(_AppBase):
             bilingual_pair,
             translation_engine,
             noise_reduction,
+            lab_bg,
+            font_size,
         ) = (
             self._current_run_params()
         )
@@ -1355,6 +1492,8 @@ class SubtitleTranslatorApp(_AppBase):
             style=style,
             translation_engine=translation_engine,
             noise_reduction=noise_reduction,
+            lab_bg=lab_bg,
+            font_size=font_size,
         )
 
         thread = threading.Thread(
@@ -1370,6 +1509,8 @@ class SubtitleTranslatorApp(_AppBase):
                 translation_engine,
                 noise_reduction,
                 run_prefs,
+                lab_bg,
+                font_size,
             ),
             daemon=True,
         )
@@ -1435,6 +1576,8 @@ class SubtitleTranslatorApp(_AppBase):
             style=style,
             translation_engine=translation_engine,
             noise_reduction=noise_reduction,
+            lab_bg=lab_bg,
+            font_size=font_size,
         )
 
         thread = threading.Thread(
@@ -1453,6 +1596,8 @@ class SubtitleTranslatorApp(_AppBase):
                 translation_engine,
                 noise_reduction,
                 run_prefs,
+                lab_bg,
+                font_size,
             ),
             daemon=True,
         )
@@ -1471,6 +1616,8 @@ class SubtitleTranslatorApp(_AppBase):
         translation_engine: str,
         noise_reduction: str,
         run_prefs: dict | None = None,
+        lab_bg: str = LABYRINTHE_BG_DEFAULT,
+        font_size: str = DEFAULT_FONT_SIZE_LABEL,
     ) -> None:
         try:
             result = process_video(
@@ -1487,6 +1634,8 @@ class SubtitleTranslatorApp(_AppBase):
                 bilingual_pair=bilingual_pair,
                 translation_engine=translation_engine,
                 noise_reduction=noise_reduction,
+                labyrinthe_bg=lab_bg,
+                font_size_label=font_size,
             )
             if run_prefs is not None:
                 _save_run_prefs(run_prefs)
@@ -1512,6 +1661,8 @@ class SubtitleTranslatorApp(_AppBase):
         translation_engine: str,
         noise_reduction: str,
         run_prefs: dict | None = None,
+        lab_bg: str = LABYRINTHE_BG_DEFAULT,
+        font_size: str = DEFAULT_FONT_SIZE_LABEL,
     ) -> None:
         succeeded: list[ProcessResult] = []
         skipped: list[Path] = []
@@ -1743,6 +1894,8 @@ class SubtitleTranslatorApp(_AppBase):
                     translator_cache=translator_cache,
                     translation_engine=translation_engine,
                     noise_reduction=noise_reduction,
+                    labyrinthe_bg=lab_bg,
+                    font_size_label=font_size,
                 )
                 elapsed_this = max(0.01, time.monotonic() - cur_start)
                 succeeded.append(result)
