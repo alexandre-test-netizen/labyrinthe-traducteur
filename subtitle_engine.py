@@ -320,7 +320,7 @@ def _restore_terminal_punctuation(src_text: str, tgt_text: str, tgt_lang: str) -
 
 # Couleurs et palettes du style "Sous titre Labyrinthe"
 LABYRINTHE_FONT_FILE = "SpecialElite-Regular.ttf"
-LABYRINTHE_FONT_NAME = "SpecialElite"
+LABYRINTHE_FONT_NAME = "Special Elite"
 LABYRINTHE_BG_HEX = "F6EBD5"  # Fond beige crème / parchemin clair
 LABYRINTHE_FG_HEX = "4E3524"  # Texte marron foncé / sépia
 

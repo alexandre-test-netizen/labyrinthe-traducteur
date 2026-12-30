@@ -674,7 +674,9 @@ class SubtitleTranslatorApp(_AppBase):
         )
         self.subdir_chk.pack(side="left", padx=(2, 20))
 
-        self.skip_existing_var = ctk.BooleanVar(value=self._startup_prefs["skip_existing"])
+        self.skip_existing_var = ctk.BooleanVar(
+            value=self._startup_prefs["skip_existing"]
+        )
         self.skip_existing_chk = ctk.CTkCheckBox(
             batch_opts_row,
             text="Ignorer les vidéos déjà traduites",
@@ -846,7 +848,9 @@ class SubtitleTranslatorApp(_AppBase):
 
         font_size_row = ctk.CTkFrame(out_frame, fg_color="transparent")
         font_size_row.pack(fill="x", padx=12, pady=(0, 8))
-        self.font_size_label = ctk.CTkLabel(font_size_row, text="Taille de police (MP4)")
+        self.font_size_label = ctk.CTkLabel(
+            font_size_row, text="Taille de police (MP4)"
+        )
         self.font_size_label.pack(side="left")
 
         self.font_size_var = ctk.StringVar(value=self._startup_prefs["font_size"])
@@ -1319,9 +1323,7 @@ class SubtitleTranslatorApp(_AppBase):
     def _wait_worker_then_exit(self, remaining_checks: int) -> None:
         worker = self._worker_thread
         if worker is not None and worker.is_alive() and remaining_checks > 0:
-            self.after(
-                100, lambda: self._wait_worker_then_exit(remaining_checks - 1)
-            )
+            self.after(100, lambda: self._wait_worker_then_exit(remaining_checks - 1))
             return
         self._finish_quit()
 
@@ -1463,9 +1465,7 @@ class SubtitleTranslatorApp(_AppBase):
             noise_reduction,
             lab_bg,
             font_size,
-        ) = (
-            self._current_run_params()
-        )
+        ) = self._current_run_params()
         if not self._validate_prerequisites(mode, style):
             return
 
@@ -1540,9 +1540,9 @@ class SubtitleTranslatorApp(_AppBase):
             bilingual_pair,
             translation_engine,
             noise_reduction,
-        ) = (
-            self._current_run_params()
-        )
+            lab_bg,
+            font_size,
+        ) = self._current_run_params()
         if not self._validate_prerequisites(mode, style):
             return
 
