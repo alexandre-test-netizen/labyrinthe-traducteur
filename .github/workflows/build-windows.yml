@@ -13,11 +13,11 @@ jobs:
       - name: Recuperation du code
         uses: actions/checkout@v7
 
-      - name: Verification de la police Trocchi
+      - name: Verification de la police Special Elite
         shell: pwsh
         run: |
           if (-not (Test-Path "fonts\SpecialElite-Regular.ttf")) {
-            throw "fonts\Trocchi-Regular.ttf est manquant dans le depot."
+            throw "fonts\SpecialElite-Regular.ttf est manquant dans le depot."
           }
 
       - name: Installation de Python 3.11 (64 bits)
@@ -56,6 +56,7 @@ jobs:
 
       - name: Compilation avec PyInstaller
         run: pyinstaller --noconfirm --clean --onedir --windowed --name "LabyrintheTraducteur" --icon "icon.ico" --add-data "icon.ico;." --add-data "fonts;fonts" --collect-all customtkinter --collect-all argostranslate --collect-all sentencepiece --collect-all tkinterdnd2 --collect-data faster_whisper --collect-binaries ctranslate2 --collect-binaries onnxruntime --collect-binaries av --collect-all certifi --hidden-import PIL.ImageFont app.py
+
       - name: Integration de ffmpeg.exe, copie DLL et audit sentencepiece
         shell: pwsh
         run: |
@@ -68,10 +69,10 @@ jobs:
             throw "ffmpeg.exe manquant."
           }
 
-          $fontOk = (Test-Path "dist\LabyrintheTraducteur\_internal\fonts\Trocchi-Regular.ttf") -or
-                    (Test-Path "dist\LabyrintheTraducteur\fonts\Trocchi-Regular.ttf")
+          $fontOk = (Test-Path "dist\LabyrintheTraducteur\_internal\fonts\SpecialElite-Regular.ttf") -or
+                    (Test-Path "dist\LabyrintheTraducteur\fonts\SpecialElite-Regular.ttf")
           if (-not $fontOk) {
-            throw "Trocchi-Regular.ttf manquant dans le dossier compile."
+            throw "SpecialElite-Regular.ttf manquant dans le dossier compile."
           }
 
           $internal = "dist\LabyrintheTraducteur\_internal"
