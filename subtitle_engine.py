@@ -1,3 +1,4 @@
+import gc
 import os
 import re
 import shutil
@@ -428,6 +429,23 @@ class ProcessResult:
     final_path: Path
     bilingual: bool = False
     bilingual_pair: str | None = None
+
+
+@dataclass
+class SubtitleDraft:
+    video_path: Path
+    source_lang: str
+    target_lang: str
+    target_label: str
+    output_mode: str
+    subtitle_style: str
+    bilingual_pair: str | None
+    labyrinthe_bg: str
+    font_size_label: str
+    output_dir: Path | None
+    source_sentences: list[Sentence]
+    primary_sentences: list[Sentence]
+    secondary_sentences: list[Sentence] | None = None
 
 
 def _check_cancel(cancel_event: threading.Event | None) -> None:
@@ -1973,6 +1991,409 @@ def burn_bilingual_fr_it_mp4(
             raise
 
 
+def prepare_subtitles(
+    video_path: Path,
+    source_label: str,
+    target_label: str,
+    quality_label: str,
+    output_mode: str,
+    subtitle_style: str,
+    progress_cb: ProgressCallback,
+    cancel_event: threading.Event | None = None,
+    bilingual_fr_it: bool = False,
+    output_dir: Path | None = None,
+    whisper_model: WhisperModel | None = None,
+    translator_cache: dict[tuple[str, str], object] | None = None,
+    bilingual_pair: str | None = None,
+    translation_engine: str = ENGINE_ARGOS,
+    noise_reduction: str = NOISE_REDUCTION_DEFAULT,
+    labyrinthe_bg: str = LABYRINTHE_BG_DEFAULT,
+    font_size_label: str = DEFAULT_FONT_SIZE_LABEL,
+) -> SubtitleDraft:
+    """Étape 1 : transcription Whisper + phrases + traduction(s), puis libération RAM."""
+    video_path = video_path.resolve()
+    if not video_path.is_file():
+        raise FileNotFoundError(f"Vidéo introuvable : {video_path}")
+
+    active_pair = bilingual_pair or (BILINGUAL_FR_IT if bilingual_fr_it else None)
+    if active_pair is not None:
+        if active_pair not in BILINGUAL_PAIRS:
+            raise ValueError(f"Mode bilingue inconnu : {active_pair}")
+        output_mode = "MP4 incrusté"
+        subtitle_style = STYLE_LABYRINTHE
+
+    if output_mode in ("MKV activable", "MP4 incrusté") and not find_ffmpeg():
+        raise RuntimeError(
+            "FFmpeg est introuvable. Placez ffmpeg.exe dans le même dossier que "
+            "l'application (ou choisissez le mode « Fichier .srt »)."
+        )
+
+    if output_mode == "MP4 incrusté" and subtitle_style == STYLE_LABYRINTHE:
+        if find_font(LABYRINTHE_FONT_FILE) is None:
+            raise FileNotFoundError(
+                f"Police introuvable : fonts/{LABYRINTHE_FONT_FILE}\n"
+                f"Placez {LABYRINTHE_FONT_FILE} dans le dossier fonts/ ou sélectionnez "
+                "le style « Classique blanc »."
+            )
+
+    src_code = None if source_label == "Détection auto" else LANGUAGES[source_label][0]
+    tgt_code, _tgt_iso3 = LANGUAGES[target_label]
+    model_size = WHISPER_MODELS[quality_label]
+
+    _check_cancel(cancel_event)
+    owns_whisper = whisper_model is None
+    model: WhisperModel | None = None
+    segments = None
+    info = None
+    words: list[dict] = []
+    detected_lang = (src_code or "en").lower().split("-")[0]
+
+    try:
+        if owns_whisper:
+            progress_cb(0.03, f"Chargement du modèle Whisper ({model_size})…")
+            model = load_whisper_model(model_size)
+        else:
+            model = whisper_model
+            progress_cb(0.05, f"Modèle Whisper ({model_size}) prêt…")
+
+        _check_cancel(cancel_event)
+        vad_enabled, vad_params = NOISE_REDUCTION_MODES.get(
+            noise_reduction, NOISE_REDUCTION_MODES[NOISE_REDUCTION_DEFAULT]
+        )
+        progress_cb(0.08, f"Transcription audio en cours (VAD : {noise_reduction})…")
+        transcribe_kwargs: dict = {
+            "language": src_code,
+            "word_timestamps": True,
+            "vad_filter": vad_enabled,
+            "beam_size": 5,
+        }
+        if vad_enabled and vad_params is not None:
+            transcribe_kwargs["vad_parameters"] = vad_params
+        if src_code in PUNCTUATION_PROMPTS:
+            transcribe_kwargs["initial_prompt"] = PUNCTUATION_PROMPTS[src_code]
+        segments, info = model.transcribe(str(video_path), **transcribe_kwargs)
+
+        duration = float(info.duration or 0.0)
+        for seg in segments:
+            _check_cancel(cancel_event)
+            if seg.words:
+                for w_idx, w in enumerate(seg.words):
+                    words.append(
+                        {
+                            "word": w.word,
+                            "start": float(w.start),
+                            "end": float(w.end),
+                            "new_segment": (w_idx == 0),
+                        }
+                    )
+            elif seg.text and seg.text.strip():
+                words.append(
+                    {
+                        "word": seg.text.strip(),
+                        "start": float(seg.start),
+                        "end": float(seg.end),
+                        "new_segment": True,
+                    }
+                )
+            if duration > 0:
+                ratio = min(1.0, float(seg.end) / duration)
+                transcribe_span = 0.42 if active_pair is not None else 0.47
+                progress_cb(
+                    0.08 + ratio * transcribe_span,
+                    f"Transcription : {int(ratio * 100)} % ({len(words)} mots)…",
+                )
+
+        detected_lang = (src_code or info.language or "en").lower().split("-")[0]
+    finally:
+        segments = None
+        info = None
+        model = None
+        if owns_whisper:
+            gc.collect()
+
+    if not words:
+        raise RuntimeError("Aucune parole détectée dans cette vidéo.")
+
+    _check_cancel(cancel_event)
+    owns_cache = translator_cache is None
+    active_cache: dict[tuple[str, str], object] = (
+        {} if translator_cache is None else translator_cache
+    )
+
+    try:
+        # Mode bilingue (FR / IT ou EN / IT) : FR/EN éditable + IT conservé tel quel (Option A)
+        if active_pair is not None:
+            bottom_code, top_code, bottom_tag, top_tag, _out_suffix = BILINGUAL_PAIRS[
+                active_pair
+            ]
+            progress_cb(0.51, "Reconstruction des phrases complètes…")
+            sentences = _ensure_terminal_punctuation(
+                reconstruct_sentences(words), detected_lang
+            )
+            source_sentences = [Sentence(s.start, s.end, s.text) for s in sentences]
+
+            bottom_sentences = _translate_sentences(
+                sentences=sentences,
+                src_code=detected_lang,
+                tgt_code=bottom_code,
+                progress_cb=progress_cb,
+                cancel_event=cancel_event,
+                p_start=0.52,
+                p_end=0.71,
+                label_prefix=f"Traduction {bottom_tag} (bas)",
+                translator_cache=active_cache,
+                translation_engine=translation_engine,
+            )
+            top_sentences = _translate_sentences(
+                sentences=sentences,
+                src_code=detected_lang,
+                tgt_code=top_code,
+                progress_cb=progress_cb,
+                cancel_event=cancel_event,
+                p_start=0.72,
+                p_end=0.91,
+                label_prefix=f"Traduction {top_tag} (haut)",
+                translator_cache=active_cache,
+                translation_engine=translation_engine,
+            )
+
+            _check_cancel(cancel_event)
+            progress_cb(
+                1.0,
+                f"Brouillon prêt ({bottom_tag} / {top_tag}) : {len(sentences)} phrases.",
+            )
+            return SubtitleDraft(
+                video_path=video_path,
+                source_lang=detected_lang,
+                target_lang=f"{bottom_code}+{top_code}",
+                target_label=target_label,
+                output_mode=output_mode,
+                subtitle_style=subtitle_style,
+                bilingual_pair=active_pair,
+                labyrinthe_bg=labyrinthe_bg,
+                font_size_label=font_size_label,
+                output_dir=output_dir,
+                source_sentences=source_sentences,
+                primary_sentences=bottom_sentences,
+                secondary_sentences=top_sentences,
+            )
+
+        # Mode Normal
+        progress_cb(0.56, "Reconstruction des phrases complètes…")
+        sentences = _ensure_terminal_punctuation(
+            reconstruct_sentences(words), detected_lang
+        )
+        source_sentences = [Sentence(s.start, s.end, s.text) for s in sentences]
+
+        translated_sentences = _translate_sentences(
+            sentences=sentences,
+            src_code=detected_lang,
+            tgt_code=tgt_code,
+            progress_cb=progress_cb,
+            cancel_event=cancel_event,
+            p_start=0.60,
+            p_end=0.90,
+            label_prefix="Traduction phrase par phrase",
+            translator_cache=active_cache,
+            translation_engine=translation_engine,
+        )
+
+        _check_cancel(cancel_event)
+        progress_cb(1.0, f"Brouillon prêt : {len(sentences)} phrases.")
+        return SubtitleDraft(
+            video_path=video_path,
+            source_lang=detected_lang,
+            target_lang=tgt_code,
+            target_label=target_label,
+            output_mode=output_mode,
+            subtitle_style=subtitle_style,
+            bilingual_pair=None,
+            labyrinthe_bg=labyrinthe_bg,
+            font_size_label=font_size_label,
+            output_dir=output_dir,
+            source_sentences=source_sentences,
+            primary_sentences=translated_sentences,
+            secondary_sentences=None,
+        )
+    finally:
+        if owns_cache:
+            active_cache.clear()
+            gc.collect()
+
+
+def render_subtitles(
+    draft: SubtitleDraft,
+    progress_cb: ProgressCallback,
+    cancel_event: threading.Event | None = None,
+) -> ProcessResult:
+    """Étape 2 : découpe les phrases validées et génère le fichier final (.srt / MKV / MP4)."""
+    video_path = draft.video_path.resolve()
+    if not video_path.is_file():
+        raise FileNotFoundError(f"Vidéo introuvable : {video_path}")
+
+    active_pair = draft.bilingual_pair
+    output_mode = draft.output_mode
+    subtitle_style = draft.subtitle_style
+    if active_pair is not None:
+        if active_pair not in BILINGUAL_PAIRS:
+            raise ValueError(f"Mode bilingue inconnu : {active_pair}")
+        output_mode = "MP4 incrusté"
+        subtitle_style = STYLE_LABYRINTHE
+
+    ffmpeg: str | None = None
+    if output_mode in ("MKV activable", "MP4 incrusté"):
+        ffmpeg = find_ffmpeg()
+        if not ffmpeg:
+            raise RuntimeError(
+                "FFmpeg est introuvable. Placez ffmpeg.exe dans le même dossier que "
+                "l'application (ou choisissez le mode « Fichier .srt »)."
+            )
+
+    if output_mode == "MP4 incrusté" and subtitle_style == STYLE_LABYRINTHE:
+        if find_font(LABYRINTHE_FONT_FILE) is None:
+            raise FileNotFoundError(
+                f"Police introuvable : fonts/{LABYRINTHE_FONT_FILE}\n"
+                f"Placez {LABYRINTHE_FONT_FILE} dans le dossier fonts/ ou sélectionnez "
+                "le style « Classique blanc »."
+            )
+
+    primary_active = [
+        Sentence(s.start, s.end, s.text.strip())
+        for s in draft.primary_sentences
+        if s.text.strip()
+    ]
+    if not primary_active:
+        raise ValueError(
+            "Toutes les phrases sont vides. Conservez ou saisissez au moins "
+            "une réplique avant de générer le fichier."
+        )
+
+    font_size_ref = _resolve_font_size_ref(draft.font_size_label)
+    burn_max_chars, burn_max_line = _wrap_limits_for_font_size(font_size_ref)
+    output_dir = draft.output_dir
+
+    _check_cancel(cancel_event)
+
+    # Mode bilingue (FR / IT ou EN / IT) : incrustation MP4 seule (aucun fichier .srt créé)
+    if active_pair is not None and ffmpeg:
+        bottom_code, top_code, bottom_tag, top_tag, out_suffix = BILINGUAL_PAIRS[
+            active_pair
+        ]
+        secondary_active = [
+            Sentence(s.start, s.end, s.text.strip())
+            for s in (draft.secondary_sentences or [])
+            if s.text.strip()
+        ]
+        progress_cb(
+            0.10, f"Découpage lisible des sous-titres {bottom_tag} et {top_tag}…"
+        )
+        bottom_entries = build_srt_entries(
+            primary_active, max_cue_chars=burn_max_chars, max_line=burn_max_line
+        )
+        top_max_chars, top_max_line = _wrap_limits_for_font_size(
+            max(14, int(round(font_size_ref * BILINGUAL_IT_SIZE_RATIO)))
+        )
+        top_entries = build_srt_entries(
+            secondary_active, max_cue_chars=top_max_chars, max_line=top_max_line
+        )
+
+        if output_dir is not None:
+            output_dir.mkdir(parents=True, exist_ok=True)
+        final_path = _safe_output_path(video_path, out_suffix, output_dir)
+        progress_cb(
+            0.30,
+            f"Incrustation {bottom_tag} (Labyrinthe, bas) + {top_tag} (Classique blanc, haut)…",
+        )
+        burn_bilingual_fr_it_mp4(
+            ffmpeg=ffmpeg,
+            video_path=video_path,
+            fr_entries=bottom_entries,
+            it_entries=top_entries,
+            out_mp4=final_path,
+            cancel_event=cancel_event,
+            labyrinthe_bg=draft.labyrinthe_bg,
+            font_size_ref=font_size_ref,
+        )
+
+        progress_cb(
+            1.0,
+            f"Terminé ({bottom_tag} / {top_tag}) ! {len(primary_active)} phrases → {final_path.name}",
+        )
+        return ProcessResult(
+            source_lang=draft.source_lang,
+            target_lang=f"{bottom_code}+{top_code}",
+            sentence_count=len(primary_active),
+            cue_count=len(bottom_entries),
+            srt_path=None,
+            final_path=final_path,
+            bilingual=True,
+            bilingual_pair=active_pair,
+        )
+
+    # Mode Normal
+    tgt_code, tgt_iso3 = LANGUAGES[draft.target_label]
+    progress_cb(0.10, "Découpage lisible et écriture du fichier .srt…")
+    entries = build_srt_entries(primary_active)
+
+    if output_dir is not None:
+        output_dir.mkdir(parents=True, exist_ok=True)
+    srt_path = _safe_output_path(video_path, f".{tgt_code}.srt", output_dir)
+    write_srt(entries, srt_path)
+    final_path = srt_path
+
+    if output_mode == "MKV activable" and ffmpeg:
+        progress_cb(0.30, "Intégration de la piste sous-titres dans le MKV…")
+        final_path = _safe_output_path(video_path, f".{tgt_code}.mkv", output_dir)
+        mux_softsub_mkv(
+            ffmpeg,
+            video_path,
+            srt_path,
+            final_path,
+            tgt_iso3,
+            draft.target_label,
+            cancel_event=cancel_event,
+        )
+    elif output_mode == "MP4 incrusté" and ffmpeg:
+        progress_cb(
+            0.30,
+            f"Incrustation des sous-titres ({subtitle_style}) dans le MP4…",
+        )
+        final_path = _safe_output_path(
+            video_path, f".{tgt_code}.sous-titres.mp4", output_dir
+        )
+        burn_entries = (
+            entries
+            if (burn_max_chars, burn_max_line) == (84, 42)
+            else build_srt_entries(
+                primary_active,
+                max_cue_chars=burn_max_chars,
+                max_line=burn_max_line,
+            )
+        )
+        burn_hardsub_mp4(
+            ffmpeg=ffmpeg,
+            video_path=video_path,
+            srt_path=srt_path,
+            entries=burn_entries,
+            out_mp4=final_path,
+            subtitle_style=subtitle_style,
+            cancel_event=cancel_event,
+            labyrinthe_bg=draft.labyrinthe_bg,
+            font_size_ref=font_size_ref,
+        )
+
+    progress_cb(1.0, f"Terminé ! {len(primary_active)} phrases → {final_path.name}")
+    return ProcessResult(
+        source_lang=draft.source_lang,
+        target_lang=tgt_code,
+        sentence_count=len(primary_active),
+        cue_count=len(entries),
+        srt_path=srt_path,
+        final_path=final_path,
+        bilingual=False,
+    )
+
+
 def process_video(
     video_path: Path,
     source_label: str,
@@ -1993,265 +2414,31 @@ def process_video(
     font_size_label: str = DEFAULT_FONT_SIZE_LABEL,
 ) -> ProcessResult:
     """Pipeline complet : transcription -> phrases -> traduction(s) -> .srt / MKV / MP4."""
-    video_path = video_path.resolve()
-    if not video_path.is_file():
-        raise FileNotFoundError(f"Vidéo introuvable : {video_path}")
-
-    active_pair = bilingual_pair or (BILINGUAL_FR_IT if bilingual_fr_it else None)
-    if active_pair is not None:
-        if active_pair not in BILINGUAL_PAIRS:
-            raise ValueError(f"Mode bilingue inconnu : {active_pair}")
-        output_mode = "MP4 incrusté"
-        subtitle_style = STYLE_LABYRINTHE
-
-    ffmpeg: str | None = None
-    if output_mode in ("MKV activable", "MP4 incrusté"):
-        ffmpeg = find_ffmpeg()
-        if not ffmpeg:
-            raise RuntimeError(
-                "FFmpeg est introuvable. Placez ffmpeg.exe dans le même dossier que "
-                "l'application (ou choisissez le mode « Fichier .srt »)."
-            )
-
-    if output_mode == "MP4 incrusté" and subtitle_style == STYLE_LABYRINTHE:
-        if find_font(LABYRINTHE_FONT_FILE) is None:
-            raise FileNotFoundError(
-                f"Police introuvable : fonts/{LABYRINTHE_FONT_FILE}\n"
-                "Placez Trocchi-Regular.ttf dans le dossier fonts/ ou sélectionnez "
-                "le style « Classique blanc »."
-            )
-
-    src_code = None if source_label == "Détection auto" else LANGUAGES[source_label][0]
-    tgt_code, tgt_iso3 = LANGUAGES[target_label]
-    model_size = WHISPER_MODELS[quality_label]
-    font_size_ref = _resolve_font_size_ref(font_size_label)
-    burn_max_chars, burn_max_line = _wrap_limits_for_font_size(font_size_ref)
-
-    _check_cancel(cancel_event)
-    if whisper_model is None:
-        progress_cb(0.03, f"Chargement du modèle Whisper ({model_size})…")
-        model = load_whisper_model(model_size)
-    else:
-        model = whisper_model
-        progress_cb(0.05, f"Modèle Whisper ({model_size}) prêt…")
-
-    _check_cancel(cancel_event)
-    vad_enabled, vad_params = NOISE_REDUCTION_MODES.get(
-        noise_reduction, NOISE_REDUCTION_MODES[NOISE_REDUCTION_DEFAULT]
-    )
-    progress_cb(0.08, f"Transcription audio en cours (VAD : {noise_reduction})…")
-    transcribe_kwargs: dict = {
-        "language": src_code,
-        "word_timestamps": True,
-        "vad_filter": vad_enabled,
-        "beam_size": 5,
-    }
-    if vad_enabled and vad_params is not None:
-        transcribe_kwargs["vad_parameters"] = vad_params
-    if src_code in PUNCTUATION_PROMPTS:
-        transcribe_kwargs["initial_prompt"] = PUNCTUATION_PROMPTS[src_code]
-    segments, info = model.transcribe(str(video_path), **transcribe_kwargs)
-
-    duration = float(info.duration or 0.0)
-    words: list[dict] = []
-    for seg in segments:
-        _check_cancel(cancel_event)
-        if seg.words:
-            for w_idx, w in enumerate(seg.words):
-                words.append(
-                    {
-                        "word": w.word,
-                        "start": float(w.start),
-                        "end": float(w.end),
-                        "new_segment": (w_idx == 0),
-                    }
-                )
-        elif seg.text and seg.text.strip():
-            words.append(
-                {
-                    "word": seg.text.strip(),
-                    "start": float(seg.start),
-                    "end": float(seg.end),
-                    "new_segment": True,
-                }
-            )
-        if duration > 0:
-            ratio = min(1.0, float(seg.end) / duration)
-            transcribe_span = 0.42 if active_pair is not None else 0.47
-            progress_cb(
-                0.08 + ratio * transcribe_span,
-                f"Transcription : {int(ratio * 100)} % ({len(words)} mots)…",
-            )
-
-    if not words:
-        raise RuntimeError("Aucune parole détectée dans cette vidéo.")
-
-    # Partage le cache en mémoire entre les deux pistes d'un mode bilingue
-    if translator_cache is None:
-        translator_cache = {}
-
-    _check_cancel(cancel_event)
-    detected_lang = (src_code or info.language or "en").lower().split("-")[0]
-
-    # Mode bilingue (FR / IT ou EN / IT) : incrustation MP4 seule (aucun fichier .srt créé)
-    if active_pair is not None and ffmpeg:
-        bottom_code, top_code, bottom_tag, top_tag, out_suffix = BILINGUAL_PAIRS[
-            active_pair
-        ]
-        progress_cb(0.51, "Reconstruction des phrases complètes…")
-        sentences = _ensure_terminal_punctuation(
-            reconstruct_sentences(words), detected_lang
-        )
-
-        bottom_sentences = _translate_sentences(
-            sentences=sentences,
-            src_code=detected_lang,
-            tgt_code=bottom_code,
-            progress_cb=progress_cb,
-            cancel_event=cancel_event,
-            p_start=0.52,
-            p_end=0.71,
-            label_prefix=f"Traduction {bottom_tag} (bas)",
-            translator_cache=translator_cache,
-            translation_engine=translation_engine,
-        )
-        top_sentences = _translate_sentences(
-            sentences=sentences,
-            src_code=detected_lang,
-            tgt_code=top_code,
-            progress_cb=progress_cb,
-            cancel_event=cancel_event,
-            p_start=0.72,
-            p_end=0.91,
-            label_prefix=f"Traduction {top_tag} (haut)",
-            translator_cache=translator_cache,
-            translation_engine=translation_engine,
-        )
-
-        _check_cancel(cancel_event)
-        progress_cb(
-            0.92, f"Découpage lisible des sous-titres {bottom_tag} et {top_tag}…"
-        )
-        bottom_entries = build_srt_entries(
-            bottom_sentences, max_cue_chars=burn_max_chars, max_line=burn_max_line
-        )
-        top_max_chars, top_max_line = _wrap_limits_for_font_size(
-            max(14, int(round(font_size_ref * BILINGUAL_IT_SIZE_RATIO)))
-        )
-        top_entries = build_srt_entries(
-            top_sentences, max_cue_chars=top_max_chars, max_line=top_max_line
-        )
-
-        if output_dir is not None:
-            output_dir.mkdir(parents=True, exist_ok=True)
-        final_path = _safe_output_path(video_path, out_suffix, output_dir)
-        progress_cb(
-            0.94,
-            f"Incrustation {bottom_tag} (Labyrinthe, bas) + {top_tag} (Classique blanc, haut)…",
-        )
-        burn_bilingual_fr_it_mp4(
-            ffmpeg=ffmpeg,
-            video_path=video_path,
-            fr_entries=bottom_entries,
-            it_entries=top_entries,
-            out_mp4=final_path,
-            cancel_event=cancel_event,
-            labyrinthe_bg=labyrinthe_bg,
-            font_size_ref=font_size_ref,
-        )
-
-        progress_cb(
-            1.0,
-            f"Terminé ({bottom_tag} / {top_tag}) ! {len(sentences)} phrases → {final_path.name}",
-        )
-        return ProcessResult(
-            source_lang=detected_lang,
-            target_lang=f"{bottom_code}+{top_code}",
-            sentence_count=len(sentences),
-            cue_count=len(bottom_entries),
-            srt_path=None,
-            final_path=final_path,
-            bilingual=True,
-            bilingual_pair=active_pair,
-        )
-
-    # Mode Normal
-    progress_cb(0.56, "Reconstruction des phrases complètes…")
-    sentences = _ensure_terminal_punctuation(
-        reconstruct_sentences(words), detected_lang
-    )
-
-    translated_sentences = _translate_sentences(
-        sentences=sentences,
-        src_code=detected_lang,
-        tgt_code=tgt_code,
-        progress_cb=progress_cb,
+    draft = prepare_subtitles(
+        video_path=video_path,
+        source_label=source_label,
+        target_label=target_label,
+        quality_label=quality_label,
+        output_mode=output_mode,
+        subtitle_style=subtitle_style,
+        progress_cb=lambda frac, msg: progress_cb(
+            min(0.90, max(0.0, frac) * 0.90), msg
+        ),
         cancel_event=cancel_event,
-        p_start=0.60,
-        p_end=0.90,
-        label_prefix="Traduction phrase par phrase",
+        bilingual_fr_it=bilingual_fr_it,
+        output_dir=output_dir,
+        whisper_model=whisper_model,
         translator_cache=translator_cache,
+        bilingual_pair=bilingual_pair,
         translation_engine=translation_engine,
+        noise_reduction=noise_reduction,
+        labyrinthe_bg=labyrinthe_bg,
+        font_size_label=font_size_label,
     )
-
-    _check_cancel(cancel_event)
-    progress_cb(0.91, "Découpage lisible et écriture du fichier .srt…")
-    entries = build_srt_entries(translated_sentences)
-
-    if output_dir is not None:
-        output_dir.mkdir(parents=True, exist_ok=True)
-    srt_path = _safe_output_path(video_path, f".{tgt_code}.srt", output_dir)
-    write_srt(entries, srt_path)
-    final_path = srt_path
-
-    if output_mode == "MKV activable" and ffmpeg:
-        progress_cb(0.94, "Intégration de la piste sous-titres dans le MKV…")
-        final_path = _safe_output_path(video_path, f".{tgt_code}.mkv", output_dir)
-        mux_softsub_mkv(
-            ffmpeg,
-            video_path,
-            srt_path,
-            final_path,
-            tgt_iso3,
-            target_label,
-            cancel_event=cancel_event,
-        )
-    elif output_mode == "MP4 incrusté" and ffmpeg:
-        progress_cb(
-            0.94,
-            f"Incrustation des sous-titres ({subtitle_style}) dans le MP4…",
-        )
-        final_path = _safe_output_path(
-            video_path, f".{tgt_code}.sous-titres.mp4", output_dir
-        )
-        burn_entries = (
-            entries
-            if (burn_max_chars, burn_max_line) == (84, 42)
-            else build_srt_entries(
-                translated_sentences,
-                max_cue_chars=burn_max_chars,
-                max_line=burn_max_line,
-            )
-        )
-        burn_hardsub_mp4(
-            ffmpeg=ffmpeg,
-            video_path=video_path,
-            srt_path=srt_path,
-            entries=burn_entries,
-            out_mp4=final_path,
-            subtitle_style=subtitle_style,
-            cancel_event=cancel_event,
-            labyrinthe_bg=labyrinthe_bg,
-            font_size_ref=font_size_ref,
-        )
-
-    progress_cb(1.0, f"Terminé ! {len(sentences)} phrases → {final_path.name}")
-    return ProcessResult(
-        source_lang=detected_lang,
-        target_lang=tgt_code,
-        sentence_count=len(sentences),
-        cue_count=len(entries),
-        srt_path=srt_path,
-        final_path=final_path,
-        bilingual=False,
+    return render_subtitles(
+        draft=draft,
+        progress_cb=lambda frac, msg: progress_cb(
+            min(1.0, 0.91 + max(0.0, frac) * 0.09), msg
+        ),
+        cancel_event=cancel_event,
     )

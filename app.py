@@ -21,6 +21,7 @@ if sys.platform == "win32" and getattr(sys, "frozen", False):
 import datetime
 import json
 import gc
+import re
 import signal
 import multiprocessing
 import queue
@@ -28,7 +29,7 @@ import subprocess
 import threading
 import time
 import traceback
-from tkinter import filedialog, messagebox
+from tkinter import filedialog, messagebox, ttk
 from urllib.parse import unquote, urlparse
 
 import customtkinter as ctk
@@ -66,13 +67,17 @@ from subtitle_engine import (
     WHISPER_MODELS,
     CancelledError,
     ProcessResult,
+    SubtitleDraft,
     expected_output_path,
     find_ffmpeg,
     find_font,
+    format_srt_time,
     get_video_duration,
     list_folder_videos,
     load_whisper_model,
+    prepare_subtitles,
     process_video,
+    render_subtitles,
 )
 
 if sys.platform == "win32":
@@ -95,6 +100,8 @@ BILINGUAL_MODE_TO_PAIR: dict[str, str] = {
 }
 BATCH_SUBDIR_NAME = "traduits"
 OUTPUT_MODES = ("Fichier .srt", "MKV activable", "MP4 incrusté")
+TAB_PARAMS = "Paramètres"
+TAB_EDITOR = "Éditeur"
 
 
 # Évite les plantages de stdout/stderr avec PyInstaller --windowed
@@ -411,12 +418,26 @@ class SubtitleTranslatorApp(_AppBase):
             win_scaling = 1.0
         if win_scaling <= 0:
             win_scaling = 1.0
+        self._win_scaling = win_scaling
         logical_w = self.winfo_screenwidth() / win_scaling
         logical_h = self.winfo_screenheight() / win_scaling
         win_w = min(740, max(620, int(logical_w * 0.90)))
         win_h = min(780, max(480, int(logical_h * 0.82)))
+        self._base_win_w = win_w
+        self._base_win_h = win_h
+        self._editor_win_w = min(1080, max(win_w, int(logical_w * 0.92)))
+        self._editor_win_h = min(840, max(win_h, int(logical_h * 0.86)))
+        self._current_tab = TAB_PARAMS
         self.geometry(f"{win_w}x{win_h}")
         self.minsize(600, 480)
+
+        self._draft: SubtitleDraft | None = None
+        self._draft_original_texts: list[str] = []
+        self._draft_run_prefs: dict | None = None
+        self._draft_dirty = False
+        self._selected_idx: int | None = None
+        self._loading_editor_row = False
+        self._last_hit_range: tuple[int, int, int] | None = None
 
         self.video_path: Path | None = None
         self.folder_path: Path | None = None
@@ -449,8 +470,11 @@ class SubtitleTranslatorApp(_AppBase):
         self._apply_mode_ui_state()
         self._refresh_subtitle_preview()
         self._refresh_engine_vad_note()
+        self._set_editor_enabled(False)
         self._apply_batch_options_state()
         self._refresh_primary_btn_label()
+        self.bind("<Control-f>", self._on_ctrl_f)
+        self.bind("<Control-F>", self._on_ctrl_f)
         self.after(100, self._poll_queue)
         if len(sys.argv) > 1:
             candidate = Path(sys.argv[1])
@@ -580,9 +604,16 @@ class SubtitleTranslatorApp(_AppBase):
         )
         self.quit_btn.pack(side="right")
 
-        # Zone supérieure défilable si la hauteur d'écran ne suffit pas
-        container = ctk.CTkScrollableFrame(self, fg_color="transparent")
-        container.pack(side="top", fill="both", expand=True, padx=16, pady=(10, 0))
+        # Zone supérieure à onglets : Paramètres / Éditeur
+        self.tabview = ctk.CTkTabview(self, command=self._on_tab_change)
+        self.tabview.pack(side="top", fill="both", expand=True, padx=16, pady=(6, 0))
+        tab_params = self.tabview.add(TAB_PARAMS)
+        tab_editor = self.tabview.add(TAB_EDITOR)
+        self.tabview.set(TAB_PARAMS)
+
+        # Onglet Paramètres : zone défilable existante
+        container = ctk.CTkScrollableFrame(tab_params, fg_color="transparent")
+        container.pack(fill="both", expand=True, padx=0, pady=0)
 
         # En-tête
         ctk.CTkLabel(
@@ -863,6 +894,844 @@ class SubtitleTranslatorApp(_AppBase):
         )
         self.font_size_menu.pack(side="right")
 
+        # Option d'édition préalable (décochée par défaut, non sauvegardée, vidéo unique)
+        edit_opt_frame = ctk.CTkFrame(container)
+        edit_opt_frame.pack(fill="x", pady=(0, 8))
+
+        self.edit_before_render_var = ctk.BooleanVar(value=False)
+        self.edit_before_render_chk = ctk.CTkCheckBox(
+            edit_opt_frame,
+            text="Modifier les sous-titres avant génération (vidéo unique)",
+            variable=self.edit_before_render_var,
+            font=ctk.CTkFont(size=12),
+            command=self._refresh_primary_btn_label,
+        )
+        self.edit_before_render_chk.pack(anchor="w", padx=12, pady=(8, 2))
+
+        self.edit_opt_note_label = ctk.CTkLabel(
+            edit_opt_frame,
+            text="Décochée par défaut. Ouvre l'onglet Éditeur après la traduction avant l'export final.",
+            anchor="w",
+            wraplength=560,
+            justify="left",
+            font=ctk.CTkFont(size=11),
+            text_color=("gray35", "gray65"),
+        )
+        self.edit_opt_note_label.pack(fill="x", padx=12, pady=(0, 8))
+
+        self._build_editor_tab(tab_editor)
+
+    def _build_editor_tab(self, parent: ctk.CTkFrame) -> None:
+        # 1. Bandeau récapitulatif des paramètres figés
+        header_frame = ctk.CTkFrame(parent)
+        header_frame.pack(fill="x", padx=6, pady=(4, 6))
+
+        top_row = ctk.CTkFrame(header_frame, fg_color="transparent")
+        top_row.pack(fill="x", padx=12, pady=(8, 2))
+
+        self.editor_title_label = ctk.CTkLabel(
+            top_row,
+            text="Aucun brouillon chargé",
+            anchor="w",
+            font=ctk.CTkFont(size=13, weight="bold"),
+        )
+        self.editor_title_label.pack(side="left", fill="x", expand=True)
+
+        self.editor_count_label = ctk.CTkLabel(
+            top_row,
+            text="",
+            anchor="e",
+            font=ctk.CTkFont(size=12),
+            text_color=("gray35", "gray70"),
+        )
+        self.editor_count_label.pack(side="right")
+
+        self.editor_params_label = ctk.CTkLabel(
+            header_frame,
+            text=(
+                "Cochez « Modifier les sous-titres avant génération » dans l'onglet "
+                "Paramètres puis lancez une vidéo unique."
+            ),
+            anchor="w",
+            wraplength=920,
+            justify="left",
+            font=ctk.CTkFont(size=11),
+            text_color=("gray35", "gray65"),
+        )
+        self.editor_params_label.pack(fill="x", padx=12, pady=(0, 8))
+
+        # 2. Barre Rechercher / Remplacer (sur la piste éditable uniquement)
+        sr_frame = ctk.CTkFrame(parent)
+        sr_frame.pack(fill="x", padx=6, pady=(0, 6))
+
+        sr_row = ctk.CTkFrame(sr_frame, fg_color="transparent")
+        sr_row.pack(fill="x", padx=10, pady=(7, 2))
+
+        self.find_entry = ctk.CTkEntry(
+            sr_row,
+            placeholder_text="Rechercher…",
+            height=30,
+        )
+        self.find_entry.pack(side="left", fill="x", expand=True, padx=(0, 6))
+        self.find_entry.bind("<Return>", lambda _e: self._find_next())
+
+        self.replace_entry = ctk.CTkEntry(
+            sr_row,
+            placeholder_text="Remplacer par…",
+            height=30,
+        )
+        self.replace_entry.pack(side="left", fill="x", expand=True, padx=(0, 6))
+        self.replace_entry.bind("<Return>", lambda _e: self._replace_current())
+
+        self.match_case_var = ctk.BooleanVar(value=False)
+        self.match_case_chk = ctk.CTkCheckBox(
+            sr_row,
+            text="Aa",
+            variable=self.match_case_var,
+            width=48,
+            font=ctk.CTkFont(size=12),
+        )
+        self.match_case_chk.pack(side="left", padx=(0, 6))
+
+        self.find_next_btn = ctk.CTkButton(
+            sr_row,
+            text="Suivant",
+            width=76,
+            height=30,
+            command=self._find_next,
+        )
+        self.find_next_btn.pack(side="left", padx=(0, 5))
+
+        self.replace_btn = ctk.CTkButton(
+            sr_row,
+            text="Remplacer",
+            width=92,
+            height=30,
+            fg_color=("gray55", "gray32"),
+            hover_color=("gray45", "gray25"),
+            command=self._replace_current,
+        )
+        self.replace_btn.pack(side="left", padx=(0, 5))
+
+        self.replace_all_btn = ctk.CTkButton(
+            sr_row,
+            text="Tout rempl.",
+            width=96,
+            height=30,
+            fg_color=("gray55", "gray32"),
+            hover_color=("gray45", "gray25"),
+            command=self._replace_all,
+        )
+        self.replace_all_btn.pack(side="left")
+
+        self.search_status_label = ctk.CTkLabel(
+            sr_frame,
+            text="Ctrl+F pour rechercher dans la traduction.",
+            anchor="w",
+            font=ctk.CTkFont(size=11),
+            text_color=("gray40", "gray65"),
+        )
+        self.search_status_label.pack(fill="x", padx=12, pady=(0, 6))
+
+        # 3. Vue maître : liste légère des phrases (ttk.Treeview)
+        tree_frame = ctk.CTkFrame(parent)
+        tree_frame.pack(fill="both", expand=True, padx=6, pady=(0, 6))
+
+        self._apply_treeview_style()
+        self.cue_tree = ttk.Treeview(
+            tree_frame,
+            columns=("num", "start", "end", "text"),
+            show="headings",
+            selectmode="browse",
+            style="Lab.Treeview",
+        )
+        self.cue_tree.heading("num", text="N°")
+        self.cue_tree.heading("start", text="Début")
+        self.cue_tree.heading("end", text="Fin")
+        self.cue_tree.heading("text", text="Traduction (aperçu)")
+
+        self.cue_tree.column("num", width=58, minwidth=46, anchor="center", stretch=False)
+        self.cue_tree.column("start", width=98, minwidth=86, anchor="center", stretch=False)
+        self.cue_tree.column("end", width=98, minwidth=86, anchor="center", stretch=False)
+        self.cue_tree.column("text", width=560, minwidth=220, anchor="w", stretch=True)
+
+        tree_scroll = ctk.CTkScrollbar(
+            tree_frame,
+            orientation="vertical",
+            command=self.cue_tree.yview,
+        )
+        self.cue_tree.configure(yscrollcommand=tree_scroll.set)
+        tree_scroll.pack(side="right", fill="y", padx=(0, 4), pady=4)
+        self.cue_tree.pack(side="left", fill="both", expand=True, padx=(4, 0), pady=4)
+        self.cue_tree.bind("<<TreeviewSelect>>", self._on_tree_select)
+
+        # 4. Vue détail : source (lecture seule) à gauche | traduction (1 seul champ) à droite
+        detail_frame = ctk.CTkFrame(parent)
+        detail_frame.pack(fill="x", padx=6, pady=(0, 4))
+        detail_frame.grid_columnconfigure((0, 1), weight=1, uniform="ed")
+
+        self.editor_src_label = ctk.CTkLabel(
+            detail_frame,
+            text="Source — lecture seule",
+            anchor="w",
+            font=ctk.CTkFont(size=12, weight="bold"),
+            text_color=("gray30", "gray75"),
+        )
+        self.editor_src_label.grid(row=0, column=0, sticky="w", padx=(10, 6), pady=(8, 2))
+
+        self.editor_tgt_label = ctk.CTkLabel(
+            detail_frame,
+            text="Traduction — modifiable",
+            anchor="w",
+            font=ctk.CTkFont(size=12, weight="bold"),
+        )
+        self.editor_tgt_label.grid(row=0, column=1, sticky="w", padx=(6, 10), pady=(8, 2))
+
+        self.editor_src_box = ctk.CTkTextbox(
+            detail_frame,
+            height=105,
+            wrap="word",
+            font=ctk.CTkFont(size=13),
+            state="disabled",
+            fg_color=("gray90", "gray20"),
+            text_color=("gray25", "gray80"),
+        )
+        self.editor_src_box.grid(row=1, column=0, sticky="nsew", padx=(10, 6), pady=(0, 6))
+
+        self.editor_tgt_box = ctk.CTkTextbox(
+            detail_frame,
+            height=105,
+            wrap="word",
+            font=ctk.CTkFont(size=13),
+        )
+        self.editor_tgt_box.grid(row=1, column=1, sticky="nsew", padx=(6, 10), pady=(0, 6))
+        tb = getattr(self.editor_tgt_box, "_textbox", None)
+        if tb is not None:
+            try:
+                tb.tag_config("search_hit", background="#f39c12", foreground="#111111")
+            except Exception:
+                pass
+        self.editor_tgt_box.bind("<KeyRelease>", self._on_editor_text_change)
+        self.editor_tgt_box.bind("<FocusOut>", lambda _e: self._commit_current_edit())
+
+        nav_row = ctk.CTkFrame(detail_frame, fg_color="transparent")
+        nav_row.grid(row=2, column=0, columnspan=2, sticky="ew", padx=10, pady=(0, 8))
+
+        self.prev_cue_btn = ctk.CTkButton(
+            nav_row,
+            text="← Précédente",
+            width=116,
+            height=30,
+            fg_color=("gray55", "gray32"),
+            hover_color=("gray45", "gray25"),
+            command=lambda: self._step_editor_row(-1),
+        )
+        self.prev_cue_btn.pack(side="left", padx=(0, 6))
+
+        self.next_cue_btn = ctk.CTkButton(
+            nav_row,
+            text="Suivante →",
+            width=116,
+            height=30,
+            fg_color=("gray55", "gray32"),
+            hover_color=("gray45", "gray25"),
+            command=lambda: self._step_editor_row(1),
+        )
+        self.next_cue_btn.pack(side="left", padx=(0, 10))
+
+        self.reset_cue_btn = ctk.CTkButton(
+            nav_row,
+            text="Rétablir cette phrase",
+            width=155,
+            height=30,
+            fg_color="transparent",
+            border_width=1,
+            text_color=("gray20", "gray90"),
+            command=self._reset_current_cue,
+        )
+        self.reset_cue_btn.pack(side="left")
+
+        self.discard_draft_btn = ctk.CTkButton(
+            nav_row,
+            text="Abandonner le brouillon",
+            width=172,
+            height=30,
+            fg_color=("#B84040", "#8F3030"),
+            hover_color=("#963232", "#702424"),
+            text_color="white",
+            command=self._on_discard_draft_click,
+        )
+        self.discard_draft_btn.pack(side="right")
+
+    def _apply_treeview_style(self) -> None:
+        is_dark = ctk.get_appearance_mode().lower() == "dark"
+        if is_dark:
+            bg = "#2b2b2b"
+            fg = "#e5e5e5"
+            h_bg = "#3a3a3a"
+            h_fg = "#f2f2f2"
+            h_active = "#4a4a4a"
+            sel_bg = "#1f6aa5"
+            sel_fg = "#ffffff"
+            mod_fg = "#f5cba7"
+            border = "#3a3a3a"
+        else:
+            bg = "#f9f9f9"
+            fg = "#1a1a1a"
+            h_bg = "#e3e3e3"
+            h_fg = "#1a1a1a"
+            h_active = "#d5d5d5"
+            sel_bg = "#1f6aa5"
+            sel_fg = "#ffffff"
+            mod_fg = "#7e5109"
+            border = "#cccccc"
+
+        style = ttk.Style(self)
+        try:
+            style.theme_use("clam")
+        except Exception:
+            pass
+        row_h = max(26, int(round(26 * max(1.0, self._win_scaling))))
+        style.configure(
+            "Lab.Treeview",
+            background=bg,
+            fieldbackground=bg,
+            foreground=fg,
+            bordercolor=border,
+            rowheight=row_h,
+        )
+        style.map(
+            "Lab.Treeview",
+            background=[("selected", sel_bg)],
+            foreground=[("selected", sel_fg)],
+        )
+        style.configure(
+            "Lab.Treeview.Heading",
+            background=h_bg,
+            foreground=h_fg,
+            bordercolor=border,
+            relief="flat",
+        )
+        style.map(
+            "Lab.Treeview.Heading",
+            background=[("active", h_active)],
+        )
+        if hasattr(self, "cue_tree"):
+            self.cue_tree.tag_configure("modified", foreground=mod_fg)
+
+    def _set_tabs_enabled(self, enabled: bool) -> None:
+        seg = getattr(self.tabview, "_segmented_button", None)
+        if seg is not None:
+            try:
+                seg.configure(state="normal" if enabled else "disabled")
+            except Exception:
+                pass
+
+    def _apply_window_size_for_tab(self, tab_name: str) -> None:
+        if self._closing:
+            return
+        if tab_name == TAB_EDITOR:
+            target_w, target_h = self._editor_win_w, self._editor_win_h
+        else:
+            target_w, target_h = self._base_win_w, self._base_win_h
+        self.geometry(f"{target_w}x{target_h}")
+        wrap = max(520, target_w - 80)
+        self.status_label.configure(wraplength=wrap)
+        self.batch_status_label.configure(wraplength=wrap)
+
+    def _on_tab_change(self) -> None:
+        new_tab = self.tabview.get()
+        if self._current_tab == TAB_EDITOR and new_tab != TAB_EDITOR:
+            self._commit_current_edit()
+        self._current_tab = new_tab
+        self._apply_window_size_for_tab(new_tab)
+        self._refresh_primary_btn_label()
+
+    @staticmethod
+    def _normalize_editor_text(text: str) -> str:
+        return re.sub(r"\s+", " ", text).strip()
+
+    @staticmethod
+    def _format_preview_text(text: str) -> str:
+        flat = re.sub(r"\s+", " ", text).strip()
+        return flat if flat else "(vide)"
+
+    def _set_editor_enabled(self, enabled: bool) -> None:
+        state = "normal" if enabled else "disabled"
+        self.find_entry.configure(state=state)
+        self.replace_entry.configure(state=state)
+        self.match_case_chk.configure(state=state)
+        self.find_next_btn.configure(state=state)
+        self.replace_btn.configure(state=state)
+        self.replace_all_btn.configure(state=state)
+        self.editor_tgt_box.configure(state=state)
+        self.prev_cue_btn.configure(state=state)
+        self.next_cue_btn.configure(state=state)
+        self.reset_cue_btn.configure(state=state)
+        self.discard_draft_btn.configure(state=state)
+        self.cue_tree.configure(selectmode="browse" if enabled else "none")
+
+    def _format_draft_summary(self, draft: SubtitleDraft) -> str:
+        vname = _short_name(draft.video_path.name, 48)
+        if draft.bilingual_pair is not None:
+            bottom_tag = "EN" if draft.bilingual_pair == BILINGUAL_EN_IT else "FR"
+            return (
+                f"Vidéo : {vname}  ·  {draft.source_lang} → {bottom_tag} / IT  ·  "
+                f"MP4 incrusté ({draft.subtitle_style}, fond : {draft.labyrinthe_bg}, "
+                f"taille : {draft.font_size_label})  ·  Piste IT conservée telle quelle"
+            )
+        if draft.output_mode == "MP4 incrusté":
+            if draft.subtitle_style == STYLE_LABYRINTHE:
+                style_info = (
+                    f" ({draft.subtitle_style}, fond : {draft.labyrinthe_bg}, "
+                    f"taille : {draft.font_size_label})"
+                )
+            else:
+                style_info = f" ({draft.subtitle_style}, taille : {draft.font_size_label})"
+        else:
+            style_info = ""
+        return (
+            f"Vidéo : {vname}  ·  {draft.source_lang} → {draft.target_lang} "
+            f"({draft.target_label})  ·  Sortie : {draft.output_mode}{style_info}"
+        )
+
+    def _load_draft(self, draft: SubtitleDraft, run_prefs: dict | None) -> None:
+        self._apply_treeview_style()
+        self._draft = draft
+        self._draft_original_texts = [s.text for s in draft.primary_sentences]
+        self._draft_run_prefs = run_prefs
+        self._draft_dirty = False
+        self._selected_idx = None
+        self._last_hit_range = None
+
+        self.editor_title_label.configure(
+            text=f"Brouillon : {_short_name(draft.video_path.name, 52)}"
+        )
+        self.editor_params_label.configure(text=self._format_draft_summary(draft))
+        self.editor_src_label.configure(
+            text=f"Source ({draft.source_lang}) — lecture seule"
+        )
+        if draft.bilingual_pair is not None:
+            bottom_tag = "EN" if draft.bilingual_pair == BILINGUAL_EN_IT else "FR"
+            self.editor_tgt_label.configure(
+                text=f"Traduction ({bottom_tag}) — modifiable (piste IT conservée)"
+            )
+        else:
+            self.editor_tgt_label.configure(
+                text=f"Traduction ({draft.target_label}) — modifiable"
+            )
+
+        for iid in self.cue_tree.get_children():
+            self.cue_tree.delete(iid)
+
+        for idx, sent in enumerate(draft.primary_sentences):
+            self.cue_tree.insert(
+                "",
+                "end",
+                iid=str(idx),
+                values=(
+                    str(idx + 1),
+                    format_srt_time(sent.start),
+                    format_srt_time(sent.end),
+                    self._format_preview_text(sent.text),
+                ),
+            )
+
+        self.search_status_label.configure(
+            text="Ctrl+F pour rechercher dans la traduction."
+        )
+        self._set_editor_enabled(True)
+        self._update_editor_counts()
+        if draft.primary_sentences:
+            self._select_editor_row(0)
+
+    def _clear_draft(self) -> None:
+        self._draft = None
+        self._draft_original_texts = []
+        self._draft_run_prefs = None
+        self._draft_dirty = False
+        self._selected_idx = None
+        self._last_hit_range = None
+
+        self._loading_editor_row = True
+        try:
+            for iid in self.cue_tree.get_children():
+                self.cue_tree.delete(iid)
+            self.editor_src_box.configure(state="normal")
+            self.editor_src_box.delete("1.0", "end")
+            self.editor_src_box.configure(state="disabled")
+            self.editor_tgt_box.configure(state="normal")
+            self.editor_tgt_box.delete("1.0", "end")
+            self.editor_tgt_box.configure(state="disabled")
+        finally:
+            self._loading_editor_row = False
+
+        self.editor_title_label.configure(text="Aucun brouillon chargé")
+        self.editor_count_label.configure(text="")
+        self.editor_params_label.configure(
+            text=(
+                "Cochez « Modifier les sous-titres avant génération » dans l'onglet "
+                "Paramètres puis lancez une vidéo unique."
+            )
+        )
+        self.editor_src_label.configure(text="Source — lecture seule")
+        self.editor_tgt_label.configure(text="Traduction — modifiable")
+        self.search_status_label.configure(
+            text="Ctrl+F pour rechercher dans la traduction."
+        )
+        self._set_editor_enabled(False)
+
+    def _is_row_modified(self, idx: int) -> bool:
+        if self._draft is None or idx < 0 or idx >= len(self._draft_original_texts):
+            return False
+        return (
+            self._draft.primary_sentences[idx].text != self._draft_original_texts[idx]
+        )
+
+    def _recompute_dirty_count(self) -> int:
+        if self._draft is None:
+            self._draft_dirty = False
+            return 0
+        count = sum(
+            1
+            for i, sent in enumerate(self._draft.primary_sentences)
+            if i < len(self._draft_original_texts)
+            and sent.text != self._draft_original_texts[i]
+        )
+        self._draft_dirty = count > 0
+        return count
+
+    def _update_editor_counts(self) -> None:
+        if self._draft is None:
+            self.editor_count_label.configure(text="")
+            return
+        total = len(self._draft.primary_sentences)
+        mod_count = self._recompute_dirty_count()
+        self.editor_count_label.configure(
+            text=f"{total} phrase{'s' if total > 1 else ''} · {mod_count} modifiée{'s' if mod_count > 1 else ''}"
+        )
+
+    def _update_tree_row(self, idx: int) -> None:
+        if self._draft is None or idx < 0 or idx >= len(self._draft.primary_sentences):
+            return
+        sent = self._draft.primary_sentences[idx]
+        modified = self._is_row_modified(idx)
+        num_label = f"• {idx + 1}" if modified else str(idx + 1)
+        tags = ("modified",) if modified else ()
+        iid = str(idx)
+        if self.cue_tree.exists(iid):
+            self.cue_tree.item(
+                iid,
+                values=(
+                    num_label,
+                    format_srt_time(sent.start),
+                    format_srt_time(sent.end),
+                    self._format_preview_text(sent.text),
+                ),
+                tags=tags,
+            )
+
+    def _commit_current_edit(self) -> None:
+        if (
+            self._loading_editor_row
+            or self._draft is None
+            or self._selected_idx is None
+            or self.is_running
+        ):
+            return
+        idx = self._selected_idx
+        if idx < 0 or idx >= len(self._draft.primary_sentences):
+            return
+        raw = self.editor_tgt_box.get("1.0", "end-1c")
+        cleaned = self._normalize_editor_text(raw)
+        if cleaned != self._draft.primary_sentences[idx].text:
+            self._draft.primary_sentences[idx].text = cleaned
+            self._last_hit_range = None
+            self._update_tree_row(idx)
+            self._update_editor_counts()
+
+    def _load_editor_row(self, idx: int) -> None:
+        if self._draft is None or idx < 0 or idx >= len(self._draft.primary_sentences):
+            return
+        self._loading_editor_row = True
+        try:
+            src_text = (
+                self._draft.source_sentences[idx].text
+                if idx < len(self._draft.source_sentences)
+                else ""
+            )
+            tgt_text = self._draft.primary_sentences[idx].text
+
+            self.editor_src_box.configure(state="normal")
+            self.editor_src_box.delete("1.0", "end")
+            self.editor_src_box.insert("1.0", src_text)
+            self.editor_src_box.configure(state="disabled")
+
+            self.editor_tgt_box.configure(state="normal")
+            self.editor_tgt_box.delete("1.0", "end")
+            self.editor_tgt_box.insert("1.0", tgt_text)
+            self._clear_search_highlight()
+            self._selected_idx = idx
+        finally:
+            self._loading_editor_row = False
+
+    def _select_editor_row(self, idx: int) -> None:
+        if self._draft is None or not self._draft.primary_sentences:
+            return
+        idx = max(0, min(len(self._draft.primary_sentences) - 1, idx))
+        if self._selected_idx is not None and self._selected_idx != idx:
+            self._commit_current_edit()
+        iid = str(idx)
+        self._loading_editor_row = True
+        try:
+            if self.cue_tree.exists(iid):
+                self.cue_tree.selection_set(iid)
+                self.cue_tree.focus(iid)
+                self.cue_tree.see(iid)
+        finally:
+            self._loading_editor_row = False
+        self._load_editor_row(idx)
+
+    def _on_tree_select(self, _event=None) -> None:
+        if self._loading_editor_row or self._draft is None or self.is_running:
+            return
+        sel = self.cue_tree.selection()
+        if not sel:
+            return
+        try:
+            new_idx = int(sel[0])
+        except ValueError:
+            return
+        if new_idx == self._selected_idx:
+            return
+        self._commit_current_edit()
+        self._last_hit_range = None
+        self._load_editor_row(new_idx)
+
+    def _on_editor_text_change(self, _event=None) -> None:
+        if (
+            self._loading_editor_row
+            or self._draft is None
+            or self._selected_idx is None
+            or self.is_running
+        ):
+            return
+        idx = self._selected_idx
+        raw = self.editor_tgt_box.get("1.0", "end-1c")
+        cleaned = self._normalize_editor_text(raw)
+        if cleaned != self._draft.primary_sentences[idx].text:
+            self._draft.primary_sentences[idx].text = cleaned
+            self._last_hit_range = None
+            self._clear_search_highlight()
+            self._update_tree_row(idx)
+            self._update_editor_counts()
+
+    def _step_editor_row(self, delta: int) -> None:
+        if self._draft is None or not self._draft.primary_sentences or self.is_running:
+            return
+        cur = self._selected_idx if self._selected_idx is not None else 0
+        self._select_editor_row(cur + delta)
+
+    def _reset_current_cue(self) -> None:
+        if self._draft is None or self._selected_idx is None or self.is_running:
+            return
+        idx = self._selected_idx
+        if idx < 0 or idx >= len(self._draft_original_texts):
+            return
+        self._draft.primary_sentences[idx].text = self._draft_original_texts[idx]
+        self._last_hit_range = None
+        self._load_editor_row(idx)
+        self._update_tree_row(idx)
+        self._update_editor_counts()
+        self.search_status_label.configure(text=f"Phrase {idx + 1} rétablie.")
+
+    def _on_discard_draft_click(self) -> None:
+        if self._draft is None or self.is_running:
+            return
+        self._commit_current_edit()
+        msg = (
+            "Abandonner ce brouillon et vos modifications ?"
+            if self._draft_dirty
+            else "Abandonner ce brouillon sans générer le fichier final ?"
+        )
+        if not messagebox.askyesno("Abandonner le brouillon", msg, parent=self):
+            return
+        self._clear_draft()
+        self.tabview.set(TAB_PARAMS)
+        self._on_tab_change()
+        self.progress.set(0.0)
+        self.status_label.configure(text="Brouillon abandonné.")
+
+    def _on_ctrl_f(self, _event=None):
+        if (
+            self._current_tab == TAB_EDITOR
+            and self._draft is not None
+            and not self.is_running
+        ):
+            self.find_entry.focus_set()
+            self.find_entry.select_range(0, "end")
+            return "break"
+        return None
+
+    def _clear_search_highlight(self) -> None:
+        tb = getattr(self.editor_tgt_box, "_textbox", None)
+        if tb is not None:
+            try:
+                tb.tag_remove("search_hit", "1.0", "end")
+            except Exception:
+                pass
+
+    def _highlight_editor_range(self, start_c: int, end_c: int) -> None:
+        tb = getattr(self.editor_tgt_box, "_textbox", None)
+        if tb is None:
+            return
+        try:
+            tb.tag_remove("search_hit", "1.0", "end")
+            s_idx = f"1.0+{start_c}c"
+            e_idx = f"1.0+{end_c}c"
+            tb.tag_add("search_hit", s_idx, e_idx)
+            tb.mark_set("insert", e_idx)
+            tb.see(s_idx)
+        except Exception:
+            pass
+
+    def _compile_search_pattern(self) -> re.Pattern[str] | None:
+        needle = self.find_entry.get()
+        if not needle:
+            self.search_status_label.configure(text="Entrez un texte à rechercher.")
+            return None
+        flags = 0 if self.match_case_var.get() else re.IGNORECASE
+        return re.compile(re.escape(needle), flags)
+
+    def _find_next(self, after_replace: bool = False) -> bool:
+        if self._draft is None or not self._draft.primary_sentences or self.is_running:
+            return False
+        pattern = self._compile_search_pattern()
+        if pattern is None:
+            return False
+
+        self._commit_current_edit()
+        sentences = self._draft.primary_sentences
+        n = len(sentences)
+        cur_idx = self._selected_idx if self._selected_idx is not None else 0
+        start_pos = (
+            self._last_hit_range[2]
+            if (self._last_hit_range is not None and self._last_hit_range[0] == cur_idx)
+            else 0
+        )
+
+        found: tuple[int, int, int, bool] | None = None
+        for offset in range(n + 1):
+            if offset == 0:
+                m = pattern.search(sentences[cur_idx].text, start_pos)
+                if m is not None:
+                    found = (cur_idx, m.start(), m.end(), False)
+                    break
+            elif offset < n:
+                idx = (cur_idx + offset) % n
+                m = pattern.search(sentences[idx].text)
+                if m is not None:
+                    found = (idx, m.start(), m.end(), idx < cur_idx)
+                    break
+            elif start_pos > 0:
+                m = pattern.search(sentences[cur_idx].text, 0, start_pos)
+                if m is not None:
+                    found = (cur_idx, m.start(), m.end(), True)
+                    break
+
+        if found is None:
+            self._last_hit_range = None
+            self._clear_search_highlight()
+            self.search_status_label.configure(
+                text=(
+                    "1 remplacement effectué (aucune autre occurrence)."
+                    if after_replace
+                    else f"Aucune occurrence pour « {self.find_entry.get()} »."
+                )
+            )
+            return False
+
+        hit_idx, start_c, end_c, wrapped = found
+        self._select_editor_row(hit_idx)
+        if self.editor_tgt_box.get("1.0", "end-1c") != sentences[hit_idx].text:
+            self._load_editor_row(hit_idx)
+        self._highlight_editor_range(start_c, end_c)
+        self._last_hit_range = (hit_idx, start_c, end_c)
+
+        wrap_note = " (retour au début)" if wrapped else ""
+        prefix = "1 remplacement effectué → " if after_replace else ""
+        self.search_status_label.configure(
+            text=f"{prefix}Phrase {hit_idx + 1} / {n}{wrap_note}."
+        )
+        return True
+
+    def _replace_current(self) -> None:
+        if self._draft is None or not self._draft.primary_sentences or self.is_running:
+            return
+        pattern = self._compile_search_pattern()
+        if pattern is None:
+            return
+
+        self._commit_current_edit()
+        if self._last_hit_range is None or self._last_hit_range[0] != self._selected_idx:
+            self._find_next()
+            return
+
+        hit_idx, start_c, end_c = self._last_hit_range
+        sent_text = self._draft.primary_sentences[hit_idx].text
+        if pattern.fullmatch(sent_text[start_c:end_c]) is None:
+            self._find_next()
+            return
+
+        repl = self.replace_entry.get()
+        prefix_norm = re.sub(r"\s+", " ", sent_text[:start_c] + repl).lstrip()
+        new_text = self._normalize_editor_text(
+            sent_text[:start_c] + repl + sent_text[end_c:]
+        )
+        next_from = min(len(new_text), len(prefix_norm))
+
+        self._draft.primary_sentences[hit_idx].text = new_text
+        self._update_tree_row(hit_idx)
+        self._load_editor_row(hit_idx)
+        self._update_editor_counts()
+        self._last_hit_range = (hit_idx, next_from, next_from)
+        self._find_next(after_replace=True)
+
+    def _replace_all(self) -> None:
+        if self._draft is None or not self._draft.primary_sentences or self.is_running:
+            return
+        pattern = self._compile_search_pattern()
+        if pattern is None:
+            return
+
+        self._commit_current_edit()
+        repl = self.replace_entry.get()
+        total_hits = 0
+        changed_rows = 0
+
+        for idx, sent in enumerate(self._draft.primary_sentences):
+            new_raw, count = pattern.subn(lambda _m: repl, sent.text)
+            if count > 0:
+                new_text = self._normalize_editor_text(new_raw)
+                sent.text = new_text
+                self._update_tree_row(idx)
+                total_hits += count
+                changed_rows += 1
+
+        self._last_hit_range = None
+        if self._selected_idx is not None:
+            self._load_editor_row(self._selected_idx)
+        self._update_editor_counts()
+
+        if total_hits > 0:
+            self.search_status_label.configure(
+                text=f"{total_hits} remplacement(s) dans {changed_rows} phrase(s)."
+            )
+        else:
+            self.search_status_label.configure(
+                text=f"Aucune occurrence pour « {self.find_entry.get()} »."
+            )
+
     def _register_window_drop_zone(self) -> None:
         if not self._dnd_enabled or DND_FILES is None:
             return
@@ -1080,6 +1949,24 @@ class SubtitleTranslatorApp(_AppBase):
         state = "normal" if (is_folder and not self.is_running) else "disabled"
         self.subdir_chk.configure(state=state)
         self.skip_existing_chk.configure(state=state)
+
+        if is_folder:
+            self.edit_before_render_var.set(False)
+            self.edit_before_render_chk.configure(state="disabled")
+            self.edit_opt_note_label.configure(
+                text=(
+                    "Désactivé en mode lot (dossier sélectionné). "
+                    "Choisissez une vidéo unique pour éditer les sous-titres."
+                )
+            )
+        elif not self.is_running:
+            self.edit_before_render_chk.configure(state="normal")
+            self.edit_opt_note_label.configure(
+                text="Décochée par défaut. Ouvre l'onglet Éditeur après la traduction avant l'export final."
+            )
+        else:
+            self.edit_before_render_chk.configure(state="disabled")
+
         if not self.is_running and not is_folder:
             self.batch_progress.set(0.0)
             self.batch_status_label.configure(
@@ -1090,6 +1977,16 @@ class SubtitleTranslatorApp(_AppBase):
     def _refresh_primary_btn_label(self) -> None:
         if self.is_running:
             return
+        if self._current_tab == TAB_EDITOR:
+            btn_state = "normal" if self._draft is not None else "disabled"
+            self.run_btn.configure(
+                state=btn_state,
+                text="Générer le fichier final",
+                fg_color=("#1f8b4c", "#239b56"),
+                hover_color=("#186f3c", "#1d8348"),
+            )
+            return
+
         if self.folder_path is not None:
             n = len(self.folder_videos)
             label = (
@@ -1097,6 +1994,8 @@ class SubtitleTranslatorApp(_AppBase):
                 if n > 0
                 else "Traduire le dossier"
             )
+        elif self.edit_before_render_var.get():
+            label = "Traduire puis éditer"
         else:
             label = "Traduire les sous-titres"
         self.run_btn.configure(
@@ -1246,6 +2145,9 @@ class SubtitleTranslatorApp(_AppBase):
             self.font_size_label.configure(text_color=("gray55", "gray45"))
             self.subdir_chk.configure(state="disabled")
             self.skip_existing_chk.configure(state="disabled")
+            self.edit_before_render_chk.configure(state="disabled")
+            self._set_editor_enabled(False)
+            self._set_tabs_enabled(False)
 
             if is_batch:
                 self.graceful_stop_btn.configure(
@@ -1272,6 +2174,8 @@ class SubtitleTranslatorApp(_AppBase):
                 self.run_btn.pack(side="left", fill="x", expand=True)
         else:
             self.run_btn.pack(side="left", fill="x", expand=True)
+            self._set_tabs_enabled(True)
+            self._set_editor_enabled(self._draft is not None)
             self._apply_mode_ui_state()
             self._apply_batch_options_state()
             self._refresh_primary_btn_label()
@@ -1299,6 +2203,17 @@ class SubtitleTranslatorApp(_AppBase):
                 parent=self,
             )
             if not confirm:
+                return
+        elif self._draft is not None:
+            self._commit_current_edit()
+            msg = (
+                "Vous avez des modifications non générées dans l'onglet Éditeur.\n"
+                "Quitter sans générer le fichier final ?"
+                if self._draft_dirty
+                else "Un brouillon de sous-titres est ouvert dans l'onglet Éditeur.\n"
+                "Quitter sans générer le fichier final ?"
+            )
+            if not messagebox.askyesno("Quitter", msg, parent=self):
                 return
 
         self._closing = True
@@ -1335,6 +2250,9 @@ class SubtitleTranslatorApp(_AppBase):
             pass
         self.last_output = None
         self._worker_thread = None
+        self._draft = None
+        self._draft_original_texts = []
+        self._draft_run_prefs = None
 
     def _finish_quit(self) -> None:
         worker = self._worker_thread
@@ -1369,8 +2287,25 @@ class SubtitleTranslatorApp(_AppBase):
             self.status_label.configure(text="Annulation demandée, patientez…")
             return
 
+        if self._current_tab == TAB_EDITOR:
+            self._start_render()
+            return
+
+        if self._draft is not None:
+            confirm = messagebox.askyesno(
+                "Brouillon en attente",
+                "Un brouillon de sous-titres est ouvert dans l'onglet Éditeur.\n"
+                "Lancer un nouveau traitement et abandonner ce brouillon ?",
+                parent=self,
+            )
+            if not confirm:
+                return
+            self._clear_draft()
+
         if self.folder_path is not None:
             self._start_batch()
+        elif self.edit_before_render_var.get():
+            self._start_prepare()
         else:
             self._start_translation()
 
@@ -1516,6 +2451,177 @@ class SubtitleTranslatorApp(_AppBase):
         )
         self._worker_thread = thread
         thread.start()
+
+    def _start_prepare(self) -> None:
+        if not self.video_path:
+            messagebox.showwarning(
+                "Aucune sélection",
+                "Sélectionnez d'abord une vidéo ou un dossier.",
+            )
+            return
+
+        (
+            src_label,
+            target,
+            qual_label,
+            mode,
+            style,
+            bilingual_pair,
+            translation_engine,
+            noise_reduction,
+            lab_bg,
+            font_size,
+        ) = self._current_run_params()
+        if not self._validate_prerequisites(mode, style):
+            return
+
+        self.is_running = True
+        self._is_batch_running = False
+        self.cancel_event.clear()
+        self.graceful_stop_event.clear()
+        self.last_output = None
+        self.open_btn.configure(state="disabled")
+        self._set_controls_state(running=True, is_batch=False)
+        self.progress.set(0.01)
+        self.batch_progress.set(0.0)
+        self.status_label.configure(text="Préparation des sous-titres pour édition…")
+        self.batch_status_label.configure(
+            text="Lot : mode vidéo unique (édition)",
+            text_color=("gray45", "gray60"),
+        )
+
+        run_prefs = self._snapshot_run_prefs(
+            bilingual_pair=bilingual_pair,
+            target=target,
+            qual_label=qual_label,
+            mode=mode,
+            style=style,
+            translation_engine=translation_engine,
+            noise_reduction=noise_reduction,
+            lab_bg=lab_bg,
+            font_size=font_size,
+        )
+
+        thread = threading.Thread(
+            target=self._worker_prepare,
+            args=(
+                self.video_path,
+                src_label,
+                target,
+                qual_label,
+                mode,
+                style,
+                bilingual_pair,
+                translation_engine,
+                noise_reduction,
+                run_prefs,
+                lab_bg,
+                font_size,
+            ),
+            daemon=True,
+        )
+        self._worker_thread = thread
+        thread.start()
+
+    def _worker_prepare(
+        self,
+        video_path: Path,
+        src_label: str,
+        tgt_label: str,
+        qual_label: str,
+        mode: str,
+        style: str,
+        bilingual_pair: str | None,
+        translation_engine: str,
+        noise_reduction: str,
+        run_prefs: dict | None = None,
+        lab_bg: str = LABYRINTHE_BG_DEFAULT,
+        font_size: str = DEFAULT_FONT_SIZE_LABEL,
+    ) -> None:
+        try:
+            draft = prepare_subtitles(
+                video_path=video_path,
+                source_label=src_label,
+                target_label=tgt_label,
+                quality_label=qual_label,
+                output_mode=mode,
+                subtitle_style=style,
+                progress_cb=lambda frac, msg: self.msg_queue.put(
+                    ("progress", frac, msg)
+                ),
+                cancel_event=self.cancel_event,
+                bilingual_pair=bilingual_pair,
+                translation_engine=translation_engine,
+                noise_reduction=noise_reduction,
+                labyrinthe_bg=lab_bg,
+                font_size_label=font_size,
+            )
+            gc.collect()
+            self.msg_queue.put(("prepare_done", draft, run_prefs))
+        except CancelledError:
+            gc.collect()
+            self.msg_queue.put(("cancelled",))
+        except Exception as exc:
+            gc.collect()
+            log_error("Erreur préparation sous-titres", traceback.format_exc())
+            self.msg_queue.put(("error", str(exc)))
+
+    def _start_render(self) -> None:
+        if self._draft is None:
+            return
+        self._commit_current_edit()
+        if not any(s.text.strip() for s in self._draft.primary_sentences):
+            messagebox.showwarning(
+                "Sous-titres vides",
+                "Toutes les phrases sont vides. Conservez ou saisissez au moins "
+                "une réplique avant de générer le fichier.",
+                parent=self,
+            )
+            return
+        if not self._validate_prerequisites(
+            self._draft.output_mode, self._draft.subtitle_style
+        ):
+            return
+
+        self.is_running = True
+        self._is_batch_running = False
+        self.cancel_event.clear()
+        self.graceful_stop_event.clear()
+        self.last_output = None
+        self.open_btn.configure(state="disabled")
+        self._set_controls_state(running=True, is_batch=False)
+        self.progress.set(0.01)
+        self.status_label.configure(text="Génération du fichier final…")
+
+        thread = threading.Thread(
+            target=self._worker_render,
+            args=(self._draft, self._draft_run_prefs),
+            daemon=True,
+        )
+        self._worker_thread = thread
+        thread.start()
+
+    def _worker_render(
+        self,
+        draft: SubtitleDraft,
+        run_prefs: dict | None = None,
+    ) -> None:
+        try:
+            result = render_subtitles(
+                draft=draft,
+                progress_cb=lambda frac, msg: self.msg_queue.put(
+                    ("progress", frac, msg)
+                ),
+                cancel_event=self.cancel_event,
+            )
+            if run_prefs is not None:
+                _save_run_prefs(run_prefs)
+            self.msg_queue.put(("render_done", result))
+        except CancelledError:
+            self.msg_queue.put(("cancelled_render",))
+        except Exception as exc:
+            log_error("Erreur génération depuis éditeur", traceback.format_exc())
+            self.msg_queue.put(("error_render", str(exc)))
 
     def _start_batch(self) -> None:
         if self.folder_path is None:
@@ -1986,6 +3092,84 @@ class SubtitleTranslatorApp(_AppBase):
                     latest_batch_progress = None
                     latest_progress = None
                     self._handle_batch_done(item[1])
+                elif kind == "prepare_done":
+                    latest_progress = None
+                    draft, run_prefs = item[1], item[2]
+                    self.is_running = False
+                    self._is_batch_running = False
+                    self._load_draft(draft, run_prefs)
+                    self.tabview.set(TAB_EDITOR)
+                    self._on_tab_change()
+                    self._set_controls_state(running=False)
+                    self.progress.set(1.0)
+                    self.status_label.configure(
+                        text=(
+                            f"Brouillon prêt : {len(draft.primary_sentences)} phrases. "
+                            "Modifiez si besoin puis cliquez sur « Générer le fichier final »."
+                        )
+                    )
+                elif kind == "render_done":
+                    latest_progress = None
+                    result = item[1]
+                    self.is_running = False
+                    self._is_batch_running = False
+                    self.last_output = result.final_path
+                    self._clear_draft()
+                    self.tabview.set(TAB_PARAMS)
+                    self._on_tab_change()
+                    self._set_controls_state(running=False)
+                    self.open_btn.configure(
+                        state="normal", text="Ouvrir le dossier du fichier"
+                    )
+                    self.progress.set(1.0)
+                    if result.bilingual:
+                        bottom_tag = (
+                            "EN" if result.bilingual_pair == BILINGUAL_EN_IT else "FR"
+                        )
+                        self.status_label.configure(
+                            text=(
+                                f"Terminé ({result.source_lang} → {bottom_tag} / IT) : "
+                                f"{result.sentence_count} phrases incrustées "
+                                f"(bas {bottom_tag} + haut IT).\n"
+                                f"Fichier : {result.final_path.name}"
+                            )
+                        )
+                    else:
+                        self.status_label.configure(
+                            text=(
+                                f"Terminé ({result.source_lang} → {result.target_lang}) : "
+                                f"{result.sentence_count} phrases regroupées en "
+                                f"{result.cue_count} sous-titres.\n"
+                                f"Fichier : {result.final_path.name}"
+                            )
+                        )
+                elif kind == "cancelled_render":
+                    latest_progress = None
+                    self.is_running = False
+                    self._is_batch_running = False
+                    self._set_controls_state(running=False)
+                    self.progress.set(0.0)
+                    self.status_label.configure(
+                        text="Génération annulée — votre brouillon est conservé dans l'onglet Éditeur."
+                    )
+                elif kind == "error_render":
+                    latest_progress = None
+                    latest_batch_progress = None
+                    err_msg = item[1]
+                    self.is_running = False
+                    self._is_batch_running = False
+                    self._set_controls_state(running=False)
+                    self.progress.set(0.0)
+                    self.status_label.configure(
+                        text=(
+                            f"Erreur : {err_msg} (brouillon conservé, détail dans erreur.log)"
+                        )
+                    )
+                    messagebox.showerror(
+                        "Erreur",
+                        f"{err_msg}\n\nVotre brouillon est conservé dans l'onglet Éditeur.\n"
+                        "Un détail a été écrit dans erreur.log.",
+                    )
                 elif kind == "cancelled":
                     latest_progress = None
                     self.is_running = False
