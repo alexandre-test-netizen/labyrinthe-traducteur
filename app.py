@@ -29,7 +29,7 @@ import subprocess
 import threading
 import time
 import traceback
-from tkinter import filedialog, messagebox, ttk
+from tkinter import filedialog, font as tkfont, messagebox, ttk
 from urllib.parse import unquote, urlparse
 
 import customtkinter as ctk
@@ -103,6 +103,10 @@ OUTPUT_MODES = ("Fichier .srt", "MKV activable", "MP4 incrusté")
 TAB_PARAMS = "Paramètres"
 TAB_EDITOR = "Éditeur"
 
+EDITOR_FONT_MIN = 12
+EDITOR_FONT_MAX = 28
+EDITOR_FONT_STEP = 2
+EDITOR_FONT_DEFAULT = 16
 
 # Évite les plantages de stdout/stderr avec PyInstaller --windowed
 class _DummyStream:
@@ -201,6 +205,17 @@ def _extract_saved_prefs(data: dict) -> dict:
     style = raw.get("style")
     lab_bg = raw.get("lab_bg")
     font_size = raw.get("font_size")
+    editor_font_size = raw.get("editor_font_size")
+    if (
+        isinstance(editor_font_size, (int, float))
+        and not isinstance(editor_font_size, bool)
+    ):
+        editor_font_size = max(
+            EDITOR_FONT_MIN,
+            min(EDITOR_FONT_MAX, int(round(editor_font_size))),
+        )
+    else:
+        editor_font_size = EDITOR_FONT_DEFAULT
 
     return {
         "qual": (
@@ -241,6 +256,7 @@ def _extract_saved_prefs(data: dict) -> dict:
             if isinstance(font_size, str) and font_size in SUBTITLE_FONT_SIZES
             else DEFAULT_FONT_SIZE_LABEL
         ),
+        "editor_font_size": editor_font_size,
     }
 
 
@@ -257,6 +273,7 @@ def _save_run_prefs(prefs: dict) -> None:
             "skip_existing",
             "lab_bg",
             "font_size",
+            "editor_font_size",
         ):
             if key in prefs:
                 current[key] = prefs[key]
@@ -270,6 +287,10 @@ def _save_run_prefs(prefs: dict) -> None:
 
 def _save_style_prefs(lab_bg: str, font_size: str) -> None:
     _save_run_prefs({"lab_bg": lab_bg, "font_size": font_size})
+
+
+def _save_editor_font_size(size: int) -> None:
+    _save_run_prefs({"editor_font_size": int(size)})
 
 
 def _terminate_child_ffmpeg() -> None:
@@ -451,6 +472,10 @@ class SubtitleTranslatorApp(_AppBase):
             Path(saved_dir) if isinstance(saved_dir, str) and saved_dir else None
         )
         self._startup_prefs = _extract_saved_prefs(saved_settings)
+        self._editor_font_size: int = self._startup_prefs["editor_font_size"]
+        self._tree_font: tkfont.Font | None = None
+        self._tree_heading_font: tkfont.Font | None = None
+        self._editor_box_font = ctk.CTkFont(size=self._editor_font_size)
         self.msg_queue: queue.Queue = queue.Queue()
         self.cancel_event = threading.Event()
         self.graceful_stop_event = threading.Event()
@@ -475,6 +500,12 @@ class SubtitleTranslatorApp(_AppBase):
         self._refresh_primary_btn_label()
         self.bind("<Control-f>", self._on_ctrl_f)
         self.bind("<Control-F>", self._on_ctrl_f)
+        for seq in ("<Control-plus>", "<Control-equal>", "<Control-KP_Add>"):
+            self.bind(seq, lambda _e: self._on_editor_zoom_key(EDITOR_FONT_STEP))
+        for seq in ("<Control-minus>", "<Control-KP_Subtract>"):
+            self.bind(seq, lambda _e: self._on_editor_zoom_key(-EDITOR_FONT_STEP))
+        for seq in ("<Control-0>", "<Control-KP_0>"):
+            self.bind(seq, self._on_editor_zoom_reset_key)
         self.after(100, self._poll_queue)
         if len(sys.argv) > 1:
             candidate = Path(sys.argv[1])
@@ -937,6 +968,49 @@ class SubtitleTranslatorApp(_AppBase):
         )
         self.editor_title_label.pack(side="left", fill="x", expand=True)
 
+        zoom_row = ctk.CTkFrame(top_row, fg_color="transparent")
+        zoom_row.pack(side="right", padx=(12, 0))
+
+        ctk.CTkLabel(
+            zoom_row,
+            text="Texte :",
+            font=ctk.CTkFont(size=12),
+            text_color=("gray35", "gray70"),
+        ).pack(side="left", padx=(0, 4))
+
+        self.editor_font_minus_btn = ctk.CTkButton(
+            zoom_row,
+            text="−",
+            width=30,
+            height=26,
+            font=ctk.CTkFont(size=15, weight="bold"),
+            fg_color=("gray55", "gray32"),
+            hover_color=("gray45", "gray25"),
+            command=lambda: self._change_editor_font_size(-EDITOR_FONT_STEP),
+        )
+        self.editor_font_minus_btn.pack(side="left")
+
+        self.editor_font_size_label = ctk.CTkLabel(
+            zoom_row,
+            text=str(self._editor_font_size),
+            width=32,
+            anchor="center",
+            font=ctk.CTkFont(size=12, weight="bold"),
+        )
+        self.editor_font_size_label.pack(side="left", padx=2)
+
+        self.editor_font_plus_btn = ctk.CTkButton(
+            zoom_row,
+            text="+",
+            width=30,
+            height=26,
+            font=ctk.CTkFont(size=15, weight="bold"),
+            fg_color=("gray55", "gray32"),
+            hover_color=("gray45", "gray25"),
+            command=lambda: self._change_editor_font_size(EDITOR_FONT_STEP),
+        )
+        self.editor_font_plus_btn.pack(side="left")
+
         self.editor_count_label = ctk.CTkLabel(
             top_row,
             text="",
@@ -1089,9 +1163,9 @@ class SubtitleTranslatorApp(_AppBase):
 
         self.editor_src_box = ctk.CTkTextbox(
             detail_frame,
-            height=105,
+            height=self._editor_box_height(),
             wrap="word",
-            font=ctk.CTkFont(size=13),
+            font=self._editor_box_font,
             state="disabled",
             fg_color=("gray90", "gray20"),
             text_color=("gray25", "gray80"),
@@ -1100,9 +1174,9 @@ class SubtitleTranslatorApp(_AppBase):
 
         self.editor_tgt_box = ctk.CTkTextbox(
             detail_frame,
-            height=105,
+            height=self._editor_box_height(),
             wrap="word",
-            font=ctk.CTkFont(size=13),
+            font=self._editor_box_font,
         )
         self.editor_tgt_box.grid(row=1, column=1, sticky="nsew", padx=(6, 10), pady=(0, 6))
         tb = getattr(self.editor_tgt_box, "_textbox", None)
@@ -1162,6 +1236,77 @@ class SubtitleTranslatorApp(_AppBase):
             command=self._on_discard_draft_click,
         )
         self.discard_draft_btn.pack(side="right")
+        self._apply_editor_font_size(save=False)
+
+    def _editor_box_height(self) -> int:
+        return min(190, max(105, int(round(self._editor_font_size * 6.5))))
+
+    def _ensure_tree_fonts(self) -> tuple[tkfont.Font, tkfont.Font]:
+        if self._tree_font is None or self._tree_heading_font is None:
+            base_family = tkfont.nametofont("TkDefaultFont").actual("family")
+            self._tree_font = tkfont.Font(family=base_family, size=-16)
+            self._tree_heading_font = tkfont.Font(
+                family=base_family, size=-14, weight="bold"
+            )
+        scale = max(1.0, self._win_scaling)
+        px_body = int(round(self._editor_font_size * scale))
+        px_head = int(round(max(12, self._editor_font_size - 1) * scale))
+        self._tree_font.configure(size=-px_body)
+        self._tree_heading_font.configure(size=-px_head)
+        return self._tree_font, self._tree_heading_font
+
+    def _change_editor_font_size(self, delta: int) -> None:
+        new_size = max(
+            EDITOR_FONT_MIN,
+            min(EDITOR_FONT_MAX, self._editor_font_size + delta),
+        )
+        if new_size == self._editor_font_size:
+            return
+        self._editor_font_size = new_size
+        self._apply_editor_font_size(save=True)
+
+    def _on_editor_zoom_key(self, delta: int):
+        if self._current_tab == TAB_EDITOR:
+            self._change_editor_font_size(delta)
+            return "break"
+        return None
+
+    def _on_editor_zoom_reset_key(self, _event=None):
+        if self._current_tab == TAB_EDITOR:
+            if self._editor_font_size != EDITOR_FONT_DEFAULT:
+                self._editor_font_size = EDITOR_FONT_DEFAULT
+                self._apply_editor_font_size(save=True)
+            return "break"
+        return None
+
+    def _apply_editor_font_size(self, save: bool = False) -> None:
+        self._apply_treeview_style()
+        self._editor_box_font.configure(size=self._editor_font_size)
+        box_h = self._editor_box_height()
+        if hasattr(self, "editor_src_box"):
+            self.editor_src_box.configure(height=box_h)
+        if hasattr(self, "editor_tgt_box"):
+            self.editor_tgt_box.configure(height=box_h)
+        if hasattr(self, "editor_font_size_label"):
+            self.editor_font_size_label.configure(text=str(self._editor_font_size))
+        if hasattr(self, "editor_font_minus_btn"):
+            self.editor_font_minus_btn.configure(
+                state=(
+                    "disabled"
+                    if self._editor_font_size <= EDITOR_FONT_MIN
+                    else "normal"
+                )
+            )
+        if hasattr(self, "editor_font_plus_btn"):
+            self.editor_font_plus_btn.configure(
+                state=(
+                    "disabled"
+                    if self._editor_font_size >= EDITOR_FONT_MAX
+                    else "normal"
+                )
+            )
+        if save:
+            _save_editor_font_size(self._editor_font_size)
 
     def _apply_treeview_style(self) -> None:
         is_dark = ctk.get_appearance_mode().lower() == "dark"
@@ -1191,7 +1336,12 @@ class SubtitleTranslatorApp(_AppBase):
             style.theme_use("clam")
         except Exception:
             pass
-        row_h = max(26, int(round(26 * max(1.0, self._win_scaling))))
+        tree_font, head_font = self._ensure_tree_fonts()
+        scale = max(1.0, self._win_scaling)
+        row_h = max(
+            int(round(26 * scale)),
+            tree_font.metrics("linespace") + int(round(10 * scale)),
+        )
         style.configure(
             "Lab.Treeview",
             background=bg,
@@ -1199,6 +1349,7 @@ class SubtitleTranslatorApp(_AppBase):
             foreground=fg,
             bordercolor=border,
             rowheight=row_h,
+            font=tree_font,
         )
         style.map(
             "Lab.Treeview",
@@ -1211,12 +1362,28 @@ class SubtitleTranslatorApp(_AppBase):
             foreground=h_fg,
             bordercolor=border,
             relief="flat",
+            padding=(6, 6),
+            font=head_font,
         )
         style.map(
             "Lab.Treeview.Heading",
             background=[("active", h_active)],
         )
         if hasattr(self, "cue_tree"):
+            pad = int(round(20 * scale))
+            num_w = max(
+                int(round(58 * scale)),
+                tree_font.measure("• 9999") + pad,
+                head_font.measure("N°") + pad,
+            )
+            time_w = max(
+                int(round(98 * scale)),
+                tree_font.measure("00:00:00,000") + pad,
+                head_font.measure("Début") + pad,
+            )
+            self.cue_tree.column("num", width=num_w, minwidth=max(46, num_w - 8))
+            self.cue_tree.column("start", width=time_w, minwidth=max(86, time_w - 8))
+            self.cue_tree.column("end", width=time_w, minwidth=max(86, time_w - 8))
             self.cue_tree.tag_configure("modified", foreground=mod_fg)
 
     def _set_tabs_enabled(self, enabled: bool) -> None:
